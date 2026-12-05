@@ -192,8 +192,8 @@ importers:
         specifier: ^5.3.0
         version: 5.3.0
       '@secretli/format':
-        specifier: https://github.com/secretli/format/releases/download/v0.7.0/secretli-format-0.7.0.tgz
-        version: https://github.com/secretli/format/releases/download/v0.7.0/secretli-format-0.7.0.tgz
+        specifier: https://github.com/secretli/format/releases/download/v0.8.0/secretli-format-0.8.0.tgz
+        version: https://github.com/secretli/format/releases/download/v0.8.0/secretli-format-0.8.0.tgz
       jsqr:
         specifier: ^1.4.0
         version: 1.4.0
@@ -574,6 +574,10 @@ packages:
     resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
     engines: {node: '>= 20.19.0'}
 
+  '@noble/post-quantum@0.7.1':
+    resolution: {integrity: sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==}
+    engines: {node: '>= 20.19.0'}
+
   '@oxc-project/types@0.160.0':
     resolution: {integrity: sha512-gw4k9syEmnckbOgw2A2FU1TBDdX9hfwV9jEn/uio65pguPzwWiXQS3OIJDMEhv9m06tj9XiEe6RoD0YA+LgreA==}
 
@@ -689,10 +693,10 @@ packages:
   '@rolldown/pluginutils@1.0.1':
     resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==}
 
-  '@secretli/format@https://github.com/secretli/format/releases/download/v0.7.0/secretli-format-0.7.0.tgz':
-    resolution: {integrity: sha512-6rlfbmvVlioy+wlEHBca64o9P5LpDU6eNVEXtnB6cBbCWwvAcQwTVfhbN7wBvucKOuBnQxC9vDVFyEQh545/tw==, tarball: https://github.com/secretli/format/releases/download/v0.7.0/secretli-format-0.7.0.tgz}
-    version: 0.7.0
-    engines: {node: '>=20'}
+  '@secretli/format@https://github.com/secretli/format/releases/download/v0.8.0/secretli-format-0.8.0.tgz':
+    resolution: {integrity: sha512-J/1FYFIS2tKTvt+oD90vjzo4/LGc2p+OPcYYOI6DutFfUbaz8zzDV9MaK4cJCocY1jxL/G6MINqmiaiKW9a1cw==, tarball: https://github.com/secretli/format/releases/download/v0.8.0/secretli-format-0.8.0.tgz}
+    version: 0.8.0
+    engines: {node: '>=20.19'}
 
   '@tailwindcss/node@4.3.5':
     resolution: {integrity: sha512-yT53FzV4ke0cr/BguDxhWMpm5MJu1O2muzk+tKw6lKHjODAsYArBbWwFbJiaksfzFv1tpkO9QHGzmfs1hJT66g==}
@@ -1790,6 +1794,12 @@ snapshots:
 
   '@noble/hashes@2.4.0': {}
 
+  '@noble/post-quantum@0.7.1':
+    dependencies:
+      '@noble/ciphers': 2.4.0
+      '@noble/curves': 2.4.0
+      '@noble/hashes': 2.4.0
+
   '@oxc-project/types@0.160.0': {}
 
   '@playwright/test@1.65.1':
@@ -1850,11 +1860,12 @@ snapshots:
 
   '@rolldown/pluginutils@1.0.1': {}
 
-  '@secretli/format@https://github.com/secretli/format/releases/download/v0.7.0/secretli-format-0.7.0.tgz':
+  '@secretli/format@https://github.com/secretli/format/releases/download/v0.8.0/secretli-format-0.8.0.tgz':
     dependencies:
       '@noble/ciphers': 2.4.0
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
+      '@noble/post-quantum': 0.7.1
 
   '@tailwindcss/node@4.3.5':
     dependencies:

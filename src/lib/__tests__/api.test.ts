@@ -18,6 +18,7 @@ import {
   type StartUploadSessionParams,
   startRetrievalSession,
   startUploadSession,
+  TRANSFER_VERSION,
   uploadSessionPart,
 } from "../api";
 
@@ -417,9 +418,9 @@ describe("short-code transfers", () => {
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => new Response("{}", { status: 200 }));
 
-    await openTransfer("transfer-id", "offer");
+    await openTransfer("transfer-id", "offer", "key");
     await claimTransfer(7);
-    await postTransferAnswer("transfer-id", "token", { share: "s", confirmation: "c" });
+    await postTransferAnswer("transfer-id", "token", { share: "s", ct: "t", confirmation: "c" });
     await awaitTransferAnswer("transfer-id", "token");
     await postTransferDelivery("transfer-id", "token", "sealed");
     await awaitTransferDelivery("transfer-id", "token");
@@ -429,6 +430,74 @@ describe("short-code transfers", () => {
     for (const [, init] of fetchSpy.mock.calls) {
       expect(init?.cache).toBe("no-store");
     }
+  });
+
+  it("opens and claims a transfer as version 2, and sends the key and the ciphertext", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response("{}", { status: 200 }));
+
+    await openTransfer("transfer-id", "offer", "key");
+    await claimTransfer(7);
+    await postTransferAnswer("transfer-id", "token", { share: "s", ct: "t", confirmation: "c" });
+
+    const sent = fetchSpy.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body))]);
+    expect(sent).toEqual([
+      [
+        "/api/v1/transfers",
+        { transfer_id: "transfer-id", offer: "offer", version: TRANSFER_VERSION, ek: "key" },
+      ],
+      ["/api/v1/transfers/claim", { nameplate: 7, version: TRANSFER_VERSION }],
+      ["/api/v1/transfers/transfer-id/answer", { share: "s", ct: "t", confirmation: "c" }],
+    ]);
+    expect(TRANSFER_VERSION).toBe(2);
+  });
+
+  it("reads a claim and an answer whole, and hands them on as they are without their version 2 parts", async () => {
+    const claimed = {
+      transfer_id: "transfer-id",
+      receiver_token: "token",
+      version: 2,
+      offer: "offer",
+      ek: "key",
+      expires_at: "2026-12-04T10:10:00Z",
+    };
+    const fromBefore = { ...claimed, version: undefined, ek: undefined };
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(claimed), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(fromBefore), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ share: "s", ct: "t", confirmation: "c" }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ share: "s", confirmation: "c" }), { status: 200 }),
+      );
+
+    await expect(claimTransfer(7)).resolves.toEqual(claimed);
+    const older = await claimTransfer(7);
+    expect(older.version).toBeUndefined();
+    expect(older.ek).toBeUndefined();
+    await expect(awaitTransferAnswer("transfer-id", "token")).resolves.toEqual({
+      share: "s",
+      ct: "t",
+      confirmation: "c",
+    });
+    const olderAnswer = await awaitTransferAnswer("transfer-id", "token");
+    expect(olderAnswer?.ct).toBeUndefined();
+  });
+
+  it("carries the reason of a refused claim in the error's details", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "refused", details: { reason: "peer_too_old" } }), {
+        status: 400,
+      }),
+    );
+
+    const failure = await claimTransfer(7).catch((err: unknown) => err);
+
+    expect(failure).toBeInstanceOf(ApiError);
+    expect((failure as ApiError).status).toBe(400);
+    expect((failure as ApiError).details).toEqual({ reason: "peer_too_old" });
   });
 });
 

@@ -429,9 +429,20 @@ export async function getVersion(): Promise<string> {
 // --- Short-code transfers ---
 //
 // A transfer runs in three legs: the sender creates it with its PAKE share
-// (the offer), the receiver claims it and posts its answer, and the sender
-// posts the delivery. Each leg is written once with POST; the other side
-// waits for it with a GET long-poll that answers 204 when its window passed.
+// and its ML-KEM encapsulation key (the offer), the receiver claims it and
+// posts its answer, and the sender posts the delivery. Each leg is written
+// once with POST; the other side waits for it with a GET long-poll that
+// answers 204 when its window passed.
+
+/**
+ * The version of the hand-over this app speaks (FORMAT.md section 11): CPace
+ * together with an ML-KEM-768 encapsulation. The app tells the relay so when
+ * it opens a transfer and when it claims one, and the relay hands a transfer
+ * only to a receiver of its own version. A transfer of another version is
+ * not handed out and stays unclaimed: that is a 400 whose details name the
+ * side that is behind, "client_too_old" or "peer_too_old".
+ */
+export const TRANSFER_VERSION = 2;
 
 export type TransferCloseReasonName = "cancelled" | "mismatch";
 
@@ -444,16 +455,27 @@ export interface OpenTransferResponse {
 export interface ClaimTransferResponse {
   readonly transfer_id: string;
   readonly receiver_token: string;
+  /** The transfer's version as the relay states it; one from before version 2 states none. */
+  readonly version?: number;
   /** The sender's PAKE share, unpadded base64url. */
   readonly offer: string;
+  /** The sender's ML-KEM-768 encapsulation key, unpadded base64url, if the relay sent one. */
+  readonly ek?: string;
   readonly expires_at: string;
 }
 
-/** The receiver's PAKE share and confirmation tag, unpadded base64url. */
+/**
+ * The receiver's PAKE share, ML-KEM-768 ciphertext and confirmation tag,
+ * unpadded base64url.
+ */
 export interface TransferAnswerBody {
   readonly share: string;
+  readonly ct: string;
   readonly confirmation: string;
 }
+
+/** The answer as a relay hands it on; one from before version 2 leaves the ciphertext out. */
+export type ReceivedTransferAnswer = Omit<TransferAnswerBody, "ct"> & { readonly ct?: string };
 
 /**
  * Transfer requests skip the HTTP cache. Both sides use the same leg URLs,
@@ -468,12 +490,24 @@ function bearer(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
-/** Creates a transfer under the id the sender picked, with its offer. */
-export function openTransfer(transferID: string, offer: string): Promise<OpenTransferResponse> {
+/**
+ * Creates a transfer under the id the sender picked, with its offer: its
+ * PAKE share and its encapsulation key.
+ */
+export function openTransfer(
+  transferID: string,
+  offer: string,
+  encapsulationKey: string,
+): Promise<OpenTransferResponse> {
   return transferRequest("/api/v1/transfers", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ transfer_id: transferID, offer }),
+    body: JSON.stringify({
+      transfer_id: transferID,
+      offer,
+      version: TRANSFER_VERSION,
+      ek: encapsulationKey,
+    }),
   });
 }
 
@@ -481,7 +515,7 @@ export function claimTransfer(nameplate: number): Promise<ClaimTransferResponse>
   return transferRequest("/api/v1/transfers/claim", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nameplate }),
+    body: JSON.stringify({ nameplate, version: TRANSFER_VERSION }),
   });
 }
 
@@ -504,8 +538,8 @@ export async function awaitTransferAnswer(
   transferID: string,
   token: string,
   signal?: AbortSignal,
-): Promise<TransferAnswerBody | null> {
-  const body = await transferRequest<TransferAnswerBody | undefined>(
+): Promise<ReceivedTransferAnswer | null> {
+  const body = await transferRequest<ReceivedTransferAnswer | undefined>(
     `/api/v1/transfers/${transferID}/answer`,
     { method: "GET", headers: bearer(token), signal },
   );

@@ -126,6 +126,11 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       web_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Temporary, while handing a link over with a code moves to its second
+      # version: this app speaks only that one, and the released client
+      # still only the first, so the client is built from its main, which
+      # speaks the second. Goes once the client is released with it.
+      cli_ref: main
 
   build-and-publish:
     needs: [check, e2e, whole-setup]
