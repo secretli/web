@@ -1,7 +1,10 @@
 /**
  * Runs short-code transfers over the HTTP relay. Pages load this module only
- * when someone sends or receives with a code, which keeps the CPace code and
- * the word list out of the initial bundle.
+ * when someone sends or receives with a code, which keeps the CPace and
+ * ML-KEM code and the word list out of the initial bundle.
+ *
+ * The hand-over is version 2 of FORMAT.md section 11 and nothing older: what
+ * the relay hands on without its version 2 parts is never run as version 1.
  */
 
 import {
@@ -31,6 +34,7 @@ import {
   postTransferAnswer,
   postTransferDelivery,
   retryDelayMs,
+  TRANSFER_VERSION,
 } from "./api";
 
 /** The typed code could not be read; nothing was sent to the server. */
@@ -107,6 +111,9 @@ export function httpSenderRelay(
       const answer = await untilDone(() => awaitTransferAnswer(transferID, token, signal), signal);
       return {
         share: base64UrlDecode(answer.share),
+        // An answer without a ciphertext is a version 1 answer. It reaches
+        // the library as no bytes, which the library ends as a mismatch.
+        ciphertext: answer.ct ? base64UrlDecode(answer.ct) : new Uint8Array(0),
         confirmation: base64UrlDecode(answer.confirmation),
       };
     },
@@ -131,6 +138,7 @@ export function httpReceiverRelay(
             token,
             {
               share: base64UrlEncode(answer.share),
+              ct: base64UrlEncode(answer.ciphertext),
               confirmation: base64UrlEncode(answer.confirmation),
             },
             signal,
@@ -174,7 +182,11 @@ export async function startSending(link: string): Promise<SendingTransfer> {
   // The offer depends on the session id, so the sender picks the id and
   // creates the transfer with its offer in one request.
   const offer = createOffer(party);
-  const opened = await openTransfer(transferID, base64UrlEncode(offer.share));
+  const opened = await openTransfer(
+    transferID,
+    base64UrlEncode(offer.share),
+    base64UrlEncode(offer.encapsulationKey),
+  );
 
   const controller = new AbortController();
   const relay = httpSenderRelay(transferID, opened.sender_token, controller.signal);
@@ -216,6 +228,14 @@ export async function receiveWithCode(input: string, signal?: AbortSignal): Prom
   signal?.addEventListener("abort", cancel, { once: true });
   const relay = httpReceiverRelay(claimed.transfer_id, claimed.receiver_token, signal);
   try {
+    // An offer without an encapsulation key is a version 1 offer. It goes to
+    // the library as no bytes, and the library ends it as a mismatch without
+    // answering. An offer that has a key, but that the relay does not name
+    // as version 2, is not run at all: the catch below releases the sender.
+    const encapsulationKey = claimed.ek ? base64UrlDecode(claimed.ek) : new Uint8Array(0);
+    if (encapsulationKey.length !== 0 && claimed.version !== TRANSFER_VERSION) {
+      throw new Error("the relay handed out a transfer that is not version 2");
+    }
     return await receiveLink(
       relay,
       {
@@ -224,6 +244,7 @@ export async function receiveWithCode(input: string, signal?: AbortSignal): Prom
         origin: window.location.origin,
       },
       base64UrlDecode(claimed.offer),
+      encapsulationKey,
     );
   } catch (err) {
     // Any other failure leaves the transfer claimed; release the sender now
@@ -239,6 +260,16 @@ function rateLimited(err: unknown): boolean {
   return err instanceof ApiError && err.status === 429;
 }
 
+/**
+ * Which side is behind, when the relay refused a transfer for its version:
+ * "client_too_old" is this page, "peer_too_old" the sender's device. Only
+ * the reason in the details of a 400 says so; the relay's words are not
+ * looked at.
+ */
+function refusalReason(err: unknown): unknown {
+  return err instanceof ApiError && err.status === 400 ? err.details?.reason : undefined;
+}
+
 /** What the sender sees when a transfer fails. */
 export function describeSendError(err: unknown): string {
   if (err instanceof CodeMismatchError) return "The code didn't match. Start again for a new code.";
@@ -252,6 +283,12 @@ export function describeSendError(err: unknown): string {
     return "Too many transfers right now. Try again in a minute.";
   }
   if (rateLimited(err)) return "Too many attempts. Wait a minute and try again.";
+  // A reload is the way to a newer page, but the link exists on this page
+  // alone and would be gone with it. Only this page can be behind while a
+  // transfer is opened, so the sender reads no other reason.
+  if (refusalReason(err) === "client_too_old") {
+    return "This page is out of date and can't send with a code. Copy the link instead: reloading would lose it.";
+  }
   return "The transfer failed. Start again for a new code.";
 }
 
@@ -267,6 +304,16 @@ export function describeReceiveError(err: unknown): string {
   }
   if (err instanceof ApiError && err.status === 409)
     return "That code was already used. Ask for a new one.";
+  // The relay refused the claim without spending it: after a reload the
+  // same code works, within its ten minutes.
+  if (refusalReason(err) === "client_too_old") {
+    return "This page is out of date. Reload it and try again.";
+  }
+  // The sender's transfer is of an older version, so its code is of no use
+  // to this page.
+  if (refusalReason(err) === "peer_too_old") {
+    return "The sender's Secretli is out of date. Once they have updated it, or reloaded the page in their browser, ask for a new code.";
+  }
   if (err instanceof CodeMismatchError) return "The code didn't match. Ask for a new code.";
   if (err instanceof TransferEndedError) {
     return err.reason === "cancelled"

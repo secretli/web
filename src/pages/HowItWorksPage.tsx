@@ -154,8 +154,11 @@ export default function HowItWorksPage() {
           The short code, a number and two words, hands a link to another device without typing it.
           The two browsers run a password-authenticated key exchange (CPace on ristretto255) with
           the two words as the password, prove to each other that they typed the same ones, and only
-          then pass the link through the server, encrypted. The server sees neither the words nor
-          the link. A code is good for 10 minutes, and a wrong one gives nothing away.
+          then pass the link through the server, encrypted. The key for that comes from a second
+          exchange as well, ML-KEM-768. Someone who records it all, the server included, would have
+          to break both to read the link later, so a quantum computer that breaks the first is not
+          enough. The server sees neither the words nor the link. A code is good for 10 minutes, and
+          a wrong one gives nothing away.
         </p>
       </Section>
 

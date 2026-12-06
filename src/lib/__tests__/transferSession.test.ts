@@ -33,12 +33,13 @@ describe("HTTP relays", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(json(200, { share: "AQID", confirmation: "BAUG" }));
+      .mockResolvedValueOnce(json(200, { share: "AQID", ct: "BwgJ", confirmation: "BAUG" }));
 
     const answer = await httpSenderRelay(TRANSFER_ID, TOKEN).awaitAnswer();
 
     expect(answer).toEqual({
       share: new Uint8Array([1, 2, 3]),
+      ciphertext: new Uint8Array([7, 8, 9]),
       confirmation: new Uint8Array([4, 5, 6]),
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -61,6 +62,7 @@ describe("HTTP relays", () => {
     await expect(
       httpReceiverRelay(TRANSFER_ID, TOKEN).answer({
         share: new Uint8Array([1]),
+        ciphertext: new Uint8Array([3]),
         confirmation: new Uint8Array([2]),
       }),
     ).rejects.toEqual(new TransferEndedError("expired"));
@@ -95,13 +97,30 @@ describe("HTTP relays", () => {
 
     await httpReceiverRelay(TRANSFER_ID, TOKEN).answer({
       share: new Uint8Array([251, 255]),
+      ciphertext: new Uint8Array([7]),
       confirmation: new Uint8Array([1]),
     });
 
     const [, init] = fetchMock.mock.calls[0];
     expect(init?.method).toBe("POST");
     expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
-    expect(JSON.parse(String(init?.body))).toEqual({ share: "-_8", confirmation: "AQ" });
+    expect(JSON.parse(String(init?.body))).toEqual({ share: "-_8", ct: "Bw", confirmation: "AQ" });
+  });
+
+  it.each([
+    // A version 1 receiver answers so.
+    ["no ciphertext", { share: "AQID", confirmation: "BAUG" }],
+    ["an empty ciphertext", { share: "AQID", ct: "", confirmation: "BAUG" }],
+  ])("hands an answer with %s to the protocol as no bytes", async (_, body) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(json(200, body));
+
+    const answer = await httpSenderRelay(TRANSFER_ID, TOKEN).awaitAnswer();
+
+    expect(answer).toEqual({
+      share: new Uint8Array([1, 2, 3]),
+      ciphertext: new Uint8Array(0),
+      confirmation: new Uint8Array([4, 5, 6]),
+    });
   });
 });
 
@@ -117,6 +136,16 @@ describe("receiveWithCode", () => {
   });
 });
 
+/** The relay's words for a receiver that is behind; no client goes by them. */
+const TOO_OLD_IN_WORDS =
+  "this version of secretli is too old to hand over links with a code: update it, then try again";
+
+/** What the relay answers a claim or an open with, with a reason in its details. */
+function refused(status: number, reason: unknown): ApiError {
+  const message = `a ${status} with the reason ${JSON.stringify(reason)}`;
+  return new ApiError(status, message, undefined, undefined, { reason });
+}
+
 describe("error messages", () => {
   it.each([
     [new CodeMismatchError(), "The code didn't match. Start again for a new code."],
@@ -130,6 +159,14 @@ describe("error messages", () => {
     ],
     [new ApiError(503, "busy"), "Too many transfers right now. Try again in a minute."],
     [new Error("boom"), "The transfer failed. Start again for a new code."],
+    [
+      refused(400, "client_too_old"),
+      "This page is out of date and can't send with a code. Copy the link instead: reloading would lose it.",
+    ],
+    // While a transfer is opened there is no other device that could be behind.
+    [refused(400, "peer_too_old"), "The transfer failed. Start again for a new code."],
+    [refused(403, "client_too_old"), "The transfer failed. Start again for a new code."],
+    [new ApiError(400, TOO_OLD_IN_WORDS), "The transfer failed. Start again for a new code."],
   ])("tells the sender about %s", (err, message) => {
     expect(describeSendError(err)).toBe(message);
   });
@@ -146,6 +183,18 @@ describe("error messages", () => {
     [new TransferEndedError("cancelled"), "The sender stopped the transfer."],
     [new TransferEndedError("expired"), "The code expired. Ask for a new one."],
     [new ApiError(429, "slow down"), "Too many attempts. Wait a minute and try again."],
+    [refused(400, "client_too_old"), "This page is out of date. Reload it and try again."],
+    [
+      refused(400, "peer_too_old"),
+      "The sender's Secretli is out of date. Once they have updated it, or reloaded the page in their browser, ask for a new code.",
+    ],
+    // Who is behind is read from the reason under a 400 and from nothing else.
+    [refused(403, "client_too_old"), "The transfer failed. Ask for a new code."],
+    [refused(500, "peer_too_old"), "The transfer failed. Ask for a new code."],
+    [refused(400, "server_too_old"), "The transfer failed. Ask for a new code."],
+    [refused(400, ["client_too_old"]), "The transfer failed. Ask for a new code."],
+    [new ApiError(400, TOO_OLD_IN_WORDS), "The transfer failed. Ask for a new code."],
+    [new ApiError(400, "bad request"), "The transfer failed. Ask for a new code."],
   ])("tells the receiver about %s", (err, message) => {
     expect(describeReceiveError(err)).toBe(message);
   });
