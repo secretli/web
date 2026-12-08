@@ -437,10 +437,12 @@ export async function getVersion(): Promise<string> {
 /**
  * The version of the hand-over this app speaks (FORMAT.md section 11): CPace
  * together with an ML-KEM-768 encapsulation. The app tells the relay so when
- * it opens a transfer and when it claims one, and the relay hands a transfer
- * only to a receiver of its own version. A transfer of another version is
- * not handed out and stays unclaimed: that is a 400 whose details name the
- * side that is behind, "client_too_old" or "peer_too_old".
+ * it opens a transfer and when it claims one. A request the relay refuses
+ * over the version takes nothing: that is a 400 whose details name the side
+ * that is behind, "client_too_old" for this page or "peer_too_old" for the
+ * sender's device. The relay of today carries one version and never sends
+ * the second; one that carries two while the hand-over moves to the next
+ * does.
  */
 export const TRANSFER_VERSION = 2;
 
@@ -455,7 +457,7 @@ export interface OpenTransferResponse {
 export interface ClaimTransferResponse {
   readonly transfer_id: string;
   readonly receiver_token: string;
-  /** The transfer's version as the relay states it; one from before version 2 states none. */
+  /** The transfer's version as the relay states it; a relay that states none sends no ek either. */
   readonly version?: number;
   /** The sender's PAKE share, unpadded base64url. */
   readonly offer: string;
@@ -474,7 +476,7 @@ export interface TransferAnswerBody {
   readonly confirmation: string;
 }
 
-/** The answer as a relay hands it on; one from before version 2 leaves the ciphertext out. */
+/** The answer as a relay hands it on, which may leave the ciphertext out, as version 1 did. */
 export type ReceivedTransferAnswer = Omit<TransferAnswerBody, "ct"> & { readonly ct?: string };
 
 /**

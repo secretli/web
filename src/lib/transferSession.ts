@@ -111,8 +111,8 @@ export function httpSenderRelay(
       const answer = await untilDone(() => awaitTransferAnswer(transferID, token, signal), signal);
       return {
         share: base64UrlDecode(answer.share),
-        // An answer without a ciphertext is a version 1 answer. It reaches
-        // the library as no bytes, which the library ends as a mismatch.
+        // An answer without a ciphertext, as version 1 had it, reaches the
+        // library as no bytes, which the library ends as a mismatch.
         ciphertext: answer.ct ? base64UrlDecode(answer.ct) : new Uint8Array(0),
         confirmation: base64UrlDecode(answer.confirmation),
       };
@@ -228,7 +228,7 @@ export async function receiveWithCode(input: string, signal?: AbortSignal): Prom
   signal?.addEventListener("abort", cancel, { once: true });
   const relay = httpReceiverRelay(claimed.transfer_id, claimed.receiver_token, signal);
   try {
-    // An offer without an encapsulation key is a version 1 offer. It goes to
+    // An offer without an encapsulation key, as version 1 had it, goes to
     // the library as no bytes, and the library ends it as a mismatch without
     // answering. An offer that has a key, but that the relay does not name
     // as version 2, is not run at all: the catch below releases the sender.
@@ -310,7 +310,7 @@ export function describeReceiveError(err: unknown): string {
     return "This page is out of date. Reload it and try again.";
   }
   // The sender's transfer is of an older version, so its code is of no use
-  // to this page.
+  // to this page. Only a relay that carries two versions says so.
   if (refusalReason(err) === "peer_too_old") {
     return "The sender's Secretli is out of date. Once they have updated it, or reloaded the page in their browser, ask for a new code.";
   }
