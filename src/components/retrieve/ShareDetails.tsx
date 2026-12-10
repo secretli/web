@@ -1,7 +1,7 @@
 import type { SecretMeta } from "@secretli/format";
 import { type FormEvent, useId, useRef, useState } from "react";
 import type { SecretMetadataResponse } from "../../lib/api";
-import { formatExpiry, formatRelativeTime, formatSize } from "../../lib/format";
+import { formatExpiry, formatSent, formatSize } from "../../lib/format";
 import Spinner from "../Spinner";
 import Button from "../ui/Button";
 import { LockIcon } from "../ui/icons";
@@ -28,7 +28,7 @@ function ownerLead(serverMeta: SecretMetadataResponse): string {
 /** What a recipient is told before deciding to open it. */
 function recipientLead(serverMeta: SecretMetadataResponse, isBundle: boolean): string {
   const size = isBundle && serverMeta.blob_size > 0 ? ` (${formatSize(serverMeta.blob_size)})` : "";
-  const sent = `${isBundle ? `A set of files${size}, sent` : "Sent"} ${formatRelativeTime(serverMeta.created_at)}.`;
+  const sent = `${isBundle ? `A set of files${size}, sent` : "Sent"} ${formatSent(serverMeta.created_at)}.`;
   const expires = formatExpiry(serverMeta.expires_at);
   return serverMeta.burn_after_read
     ? `${sent} It opens once, then it's gone. The link expires ${expires}.`

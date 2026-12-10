@@ -1,4 +1,4 @@
-import { formatExpiry, formatMoment } from "../format";
+import { formatExpiry, formatMoment, formatSent } from "../format";
 
 describe("formatExpiry", () => {
   const now = new Date(2026, 9, 5, 19, 53);
@@ -30,5 +30,28 @@ describe("formatMoment", () => {
 
   it("adds the year when it is not this one", () => {
     expect(formatMoment(new Date(2025, 11, 31, 23, 59).toISOString(), now)).toMatch(/2025/);
+  });
+});
+
+describe("formatSent", () => {
+  // The server keeps the minute a secret was made in, cut to its start.
+  const minute = new Date(2026, 11, 10, 10, 0);
+  const at = (seconds: number) => minute.getTime() + seconds * 1000;
+
+  it("says just now for a secret made a moment ago, whenever in the minute", () => {
+    expect(formatSent(minute.toISOString(), at(1))).toBe("just now");
+    // Made at 10:00:57 at the latest, opened at 10:01:01.
+    expect(formatSent(minute.toISOString(), at(61))).toBe("just now");
+    expect(formatSent(minute.toISOString(), at(119))).toBe("just now");
+  });
+
+  it("never says a secret is older than it is", () => {
+    expect(formatSent(minute.toISOString(), at(120))).toBe("1 minute ago");
+    expect(formatSent(minute.toISOString(), at(270))).toBe("3 minutes ago");
+    expect(formatSent(minute.toISOString(), at(61 * 60))).toBe("1 hour ago");
+  });
+
+  it("says just now when this clock is behind the server's", () => {
+    expect(formatSent(minute.toISOString(), at(-60))).toBe("just now");
   });
 });
