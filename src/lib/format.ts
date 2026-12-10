@@ -37,8 +37,23 @@ function calendarDaysBetween(a: Date, b: Date): number {
   return Math.round((dayB.getTime() - dayA.getTime()) / 86_400_000);
 }
 
-export function formatRelativeTime(iso: string): string {
-  const now = Date.now();
+/** The length of the time the server keeps: a secret is dated to its minute. */
+const KEPT_MINUTE_MS = 60_000;
+
+/**
+ * How long ago a secret was sent, from the time the server keeps: the
+ * minute it was made in, cut to its start. Its age lies between now and the
+ * end of that minute and now and its start; it is counted from the end, so
+ * that a secret is never said to be older than it is. One made at 10:00:57
+ * and opened at 10:01:01 was sent just now, not a minute ago.
+ */
+export function formatSent(createdAt: string, now = Date.now()): string {
+  const endOfMinute = new Date(createdAt).getTime() + KEPT_MINUTE_MS;
+  if (endOfMinute >= now) return "just now";
+  return formatRelativeTime(new Date(endOfMinute).toISOString(), now);
+}
+
+export function formatRelativeTime(iso: string, now = Date.now()): string {
   const target = new Date(iso).getTime();
   const diffMs = target - now;
   const absDiff = Math.abs(diffMs);
