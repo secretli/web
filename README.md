@@ -6,7 +6,7 @@ It is a React single-page app, built with Vite and served as static files by ngi
 
 ## Sending a link with a code
 
-Once a link is ready, **Send with a code** shows a code like `7-acid-rocket`. On the other device, open `secretli.app/c` and type it, or run `secretli receive 7-acid-rocket` with the [command-line client](https://github.com/secretli/cli), whose `secretli send` works the other way round. The receiving device then opens the secret as if the link had been pasted.
+Once a link is ready, **Send with a code** shows a code like `7-acid-rocket`. On the other device, open `secretli.app/c` and type it, or run `secretli receive 7-acid-rocket` with the [command-line client](https://github.com/secretli/cli), whose `secretli share --code` works the other way round. The receiving device then opens the secret as if the link had been pasted.
 
 - **What stays private.** The number only tells the server's relay which transfer is meant. The two words are the password of a key exchange (CPace) between the two devices and never leave them. The sender hands the link over only after the receiver has proved it typed the same words, and the relay carries public key-exchange values and a sealed, fixed-size copy of the link, never the link itself. The key that seals it comes from a second exchange as well, ML-KEM-768: someone who records a hand-over, the server included, has to break both to read the link later, so a quantum computer that breaks the first is not enough.
 - **Limits.** A code works once and for ten minutes. A wrong code ends the transfer on both sides, so someone guessing gets one try in about 1.7 million. Only the link to hand out is sent; the owner link stays on the device that made the secret.
