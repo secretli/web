@@ -59,15 +59,28 @@ function fakeRelay() {
     handOn: (answered: Body): Body => answered,
     /** Answers the open or the claim with this refusal instead. */
     refuse: undefined as Response | undefined,
+    /** When the relay says the transfer expires. */
+    expiresAt: EXPIRES_AT,
     closes: () => relay.log.filter((line) => line.startsWith("close ")),
   };
 
-  /** A long-poll: the leg when it comes, or how the transfer ended. */
-  async function waitFor(leg: Promise<Body>, change = (body: Body) => body): Promise<Response> {
+  /**
+   * A long-poll: the leg when it comes, or how the transfer ended. Like a
+   * real fetch, it gives up when the request is aborted.
+   */
+  async function waitFor(
+    leg: Promise<Body>,
+    signal: AbortSignal | null | undefined,
+    change = (body: Body) => body,
+  ): Promise<Response> {
     const ended = closed.taken.then((reason) =>
       json(410, { error: "transfer has ended", details: { reason } }),
     );
-    return Promise.race([leg.then((body) => json(200, change(body))), ended]);
+    const aborted = new Promise<never>((_, reject) => {
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    return Promise.race([leg.then((body) => json(200, change(body))), ended, aborted]);
   }
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -85,7 +98,7 @@ function fakeRelay() {
       relay.log.push("open");
       relay.wrote.open = body;
       if (relay.refuse) return relay.refuse;
-      return json(201, { nameplate: 7, sender_token: "s".repeat(43), expires_at: EXPIRES_AT });
+      return json(201, { nameplate: 7, sender_token: "s".repeat(43), expires_at: relay.expiresAt });
     }
     if (init?.method === "POST" && leg === "claim") {
       relay.log.push("claim");
@@ -118,10 +131,10 @@ function fakeRelay() {
     }
     if (leg === "answer") {
       relay.log.push("await answer");
-      return waitFor(answer.taken, relay.handOn);
+      return waitFor(answer.taken, init?.signal, relay.handOn);
     }
     relay.log.push("await delivery");
-    return waitFor(delivery.taken);
+    return waitFor(delivery.taken, init?.signal);
   });
 
   return relay;
@@ -304,5 +317,34 @@ describe("a relay that refuses a transfer for its version", () => {
       "This page is out of date and can't send with a code. Copy the link instead: reloading would lose it.",
     );
     expect(relay.log).toEqual(["open"]);
+  });
+});
+
+describe("a sender's own deadline", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("ends the wait, whatever the relay says, and closes the transfer", async () => {
+    const relay = fakeRelay();
+    // A relay that says the transfer lives an hour, and nobody answers.
+    relay.expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
+
+    const started = Date.now();
+    const sending = await startSending(LINK, 50);
+
+    expect(sending.expiresAt).toBeLessThanOrEqual(started + 1_000);
+    await expect(sending.done).rejects.toEqual(new TransferEndedError("expired"));
+    expect(describeSendError(new TransferEndedError("expired"))).toBe(
+      "Nobody entered the code in time. Start again for a new code.",
+    );
+    expect(relay.closes()).toEqual(["close cancelled"]);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("does not stop a hand-over that ends in time", async () => {
+    fakeRelay();
+
+    const sending = await startSending(LINK, 5_000);
+    await expect(receiveWithCode(sending.code)).resolves.toBe(LINK);
+    await expect(sending.done).resolves.toBeUndefined();
   });
 });

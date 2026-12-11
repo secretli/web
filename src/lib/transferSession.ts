@@ -51,6 +51,17 @@ export class CodeFormatError extends Error {
 /** The session id is the transfer id, so it is as random as a share secret. */
 const SESSION_ID_BYTES = 32;
 
+/**
+ * How long a sender waits for the receiver, by its own clock from just
+ * before it opens the transfer: a transfer's ten minutes. The relay says
+ * when a transfer expires, but a relay that does not keep to it, or whoever
+ * answers in its place, could keep the sender waiting longer; with a break
+ * of the curve, every minute of that is time to search the codes (FORMAT.md
+ * section 11.4). So the sender stops at its own deadline, whatever the
+ * relay says.
+ */
+export const SENDER_WAIT_MS = 10 * 60_000;
+
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
@@ -175,13 +186,17 @@ function transferEnded(err?: unknown): boolean {
   return err === undefined || err instanceof CodeMismatchError || err instanceof TransferEndedError;
 }
 
-export async function startSending(link: string): Promise<SendingTransfer> {
+export async function startSending(
+  link: string,
+  senderWaitMs = SENDER_WAIT_MS,
+): Promise<SendingTransfer> {
   const sid = crypto.getRandomValues(new Uint8Array(SESSION_ID_BYTES));
   const transferID = base64UrlEncode(sid);
   const party: TransferParty = { words: randomWords(), sid, origin: window.location.origin };
   // The offer depends on the session id, so the sender picks the id and
   // creates the transfer with its offer in one request.
   const offer = createOffer(party);
+  const deadline = Date.now() + senderWaitMs;
   const opened = await openTransfer(
     transferID,
     base64UrlEncode(offer.share),
@@ -191,7 +206,25 @@ export async function startSending(link: string): Promise<SendingTransfer> {
   const controller = new AbortController();
   const relay = httpSenderRelay(transferID, opened.sender_token, controller.signal);
   let ended = false;
-  const done = sendLink(relay, party, offer, link);
+  // At the sender's own deadline the wait stops, and the transfer ends as an
+  // expired one, closed so that a receiver stops waiting too.
+  let pastDeadline = false;
+  const timer = setTimeout(
+    () => {
+      pastDeadline = true;
+      controller.abort();
+    },
+    Math.max(0, deadline - Date.now()),
+  );
+  const done = sendLink(relay, party, offer, link).then(
+    () => clearTimeout(timer),
+    (err: unknown) => {
+      clearTimeout(timer);
+      if (!pastDeadline) throw err;
+      closeTransfer(transferID, opened.sender_token, "cancelled", true).catch(() => {});
+      throw new TransferEndedError("expired");
+    },
+  );
   done.then(
     () => {
       ended = true;
@@ -204,10 +237,11 @@ export async function startSending(link: string): Promise<SendingTransfer> {
 
   return {
     code: formatCode(opened.nameplate, party.words),
-    expiresAt: Date.parse(opened.expires_at),
+    expiresAt: Math.min(Date.parse(opened.expires_at), deadline),
     done,
     cancel() {
       if (ended || controller.signal.aborted) return;
+      clearTimeout(timer);
       controller.abort();
       closeTransfer(transferID, opened.sender_token, "cancelled", true).catch(() => {});
     },
