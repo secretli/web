@@ -1,6 +1,7 @@
 import { KeySet, openBundle, plannedBundleSize } from "@secretli/format";
 import { ApiError, type StartUploadSessionResponse, type UploadSessionPart } from "../api";
 import {
+  type MultipartBundleUploadResult,
   type MultipartUploadProgress,
   UploadCancelledError,
   uploadMultipartBundle,
@@ -132,20 +133,19 @@ function assembledBlob(server: FakeServer): Uint8Array {
   return out;
 }
 
-async function baseParams(files: File[], password?: string) {
-  const baseKeySet = await KeySet.generateRandom();
-  const bundleKeySet = password
-    ? await KeySet.fromShareSecret(baseKeySet.getEncoded().shareSecret, password)
-    : baseKeySet;
+function baseParams(files: File[], password = "") {
   return {
     files,
     secretType: "bundle" as const,
-    baseKeySet,
-    bundleKeySet,
-    passwordProtected: password !== undefined,
+    password,
     expiration: "1d",
     burnAfterRead: false,
   };
+}
+
+/** The keys an upload made, from the share secret it returned. */
+function keysOf(result: MultipartBundleUploadResult, password?: string): Promise<KeySet> {
+  return KeySet.fromShareSecret(result.encoded.shareSecret, password);
 }
 
 describe("uploadMultipartBundle", () => {
@@ -157,7 +157,7 @@ describe("uploadMultipartBundle", () => {
   it("cuts the encrypted bundle into parts of exactly the part size, the last one shorter", async () => {
     const server = installFakeServer();
     const file = patternedFile(13 * MIB);
-    const params = await baseParams([file]);
+    const params = baseParams([file]);
     const progress: number[] = [];
 
     const result = await uploadMultipartBundle({
@@ -189,19 +189,25 @@ describe("uploadMultipartBundle", () => {
     expect(progress.at(-1)).toBe(blob.length);
 
     // The assembled object is a version 3 bundle that decrypts with the bundle key.
-    const bundle = await openAssembled(blob, params.bundleKeySet);
+    const bundle = await openAssembled(blob, await keysOf(result));
     expect(bundle.files).toEqual([
       { index: 0, name: "payload.bin", type: "application/octet-stream", size: 13 * MIB },
     ]);
     const decrypted = new Uint8Array(await (await bundle.decryptFile(0)).arrayBuffer());
     expect(sameBytes(decrypted, new Uint8Array(await file.arrayBuffer()))).toBe(true);
-    expect(result.encoded.shareSecret).toBe(params.baseKeySet.getEncoded().shareSecret);
-    expect(result.deletionToken).toBe(params.baseKeySet.getEncoded().deletionToken);
+    // What the server was told fits what the caller gets.
+    const [declared] = api.startUploadSession.mock.calls[0];
+    expect(declared).toMatchObject({
+      public_id: result.encoded.publicID,
+      metadata_token: result.encoded.metadataToken,
+      blob_token: result.encoded.blobToken,
+      deletion_token: result.deletionToken,
+    });
   }, 30_000);
 
   it("reports encrypted, sent and stored bytes that nest and end at the total", async () => {
     installFakeServer();
-    const params = await baseParams([patternedFile(13 * MIB)]);
+    const params = baseParams([patternedFile(13 * MIB)]);
     const progress: MultipartUploadProgress[] = [];
     // A second passes between any two looks at the clock, so no report is held back.
     let clock = 0;
@@ -243,7 +249,7 @@ describe("uploadMultipartBundle", () => {
     const progress: MultipartUploadProgress[] = [];
 
     await uploadMultipartBundle({
-      ...(await baseParams([patternedFile(64)])),
+      ...baseParams([patternedFile(64)]),
       onProgress: (p) => progress.push(p),
     });
 
@@ -254,27 +260,30 @@ describe("uploadMultipartBundle", () => {
 
   it("uploads a small bundle as a single part", async () => {
     const server = installFakeServer();
-    const params = await baseParams([patternedFile(64, "tiny.bin")], "hunter2");
+    const params = baseParams([patternedFile(64, "tiny.bin")], "hunter2");
 
-    await uploadMultipartBundle(params);
+    const result = await uploadMultipartBundle(params);
 
     expect(server.parts.size).toBe(1);
     const blob = assembledBlob(server);
     expect(blob.length).toBe(server.status.blob_size);
-    const bundle = await openAssembled(blob, params.bundleKeySet);
+    const passwordKeys = await keysOf(result, "hunter2");
+    const bundle = await openAssembled(blob, passwordKeys);
     expect(bundle.files.map((file) => file.name)).toEqual(["tiny.bin"]);
     // The password-derived key is what protects the blob, not the base key.
-    await expect(openAssembled(blob, params.baseKeySet)).rejects.toThrow();
+    await expect(openAssembled(blob, await keysOf(result))).rejects.toThrow();
+    const [declared] = api.startUploadSession.mock.calls[0];
+    expect(declared.blob_token).toBe(passwordKeys.getEncoded().blobToken);
   });
 
   it("keeps the files' names out of the envelope", async () => {
     installFakeServer();
-    const params = await baseParams([patternedFile(64, "names-stay-inside.bin")]);
+    const params = baseParams([patternedFile(64, "names-stay-inside.bin")]);
 
-    await uploadMultipartBundle(params);
+    const result = await uploadMultipartBundle(params);
 
     const [{ encrypted_meta }] = api.startUploadSession.mock.calls[0];
-    expect(await params.baseKeySet.decryptMeta(encrypted_meta)).toEqual({
+    expect(await (await keysOf(result)).decryptMeta(encrypted_meta)).toEqual({
       type: "bundle",
       password_protected: false,
     });
@@ -291,7 +300,7 @@ describe("uploadMultipartBundle", () => {
       if (calls === 1) throw new ApiError(503, "storage unavailable");
       return original?.(...args);
     });
-    await expect(uploadMultipartBundle(await baseParams([file]))).resolves.toBeTruthy();
+    await expect(uploadMultipartBundle(baseParams([file]))).resolves.toBeTruthy();
     expect(calls).toBe(2);
 
     installFakeServer();
@@ -299,7 +308,7 @@ describe("uploadMultipartBundle", () => {
     api.uploadSessionPart.mockImplementation(async () => {
       throw new ApiError(400, "part rejected");
     });
-    await expect(uploadMultipartBundle(await baseParams([file]))).rejects.toMatchObject({
+    await expect(uploadMultipartBundle(baseParams([file]))).rejects.toMatchObject({
       status: 400,
     });
     expect(api.uploadSessionPart).toHaveBeenCalledTimes(1);
@@ -316,7 +325,7 @@ describe("uploadMultipartBundle", () => {
     // Part 1 fails while part 2 is still being encrypted, with nothing
     // awaiting the queue at that moment.
     await expect(
-      uploadMultipartBundle(await baseParams([patternedFile(13 * MIB)])),
+      uploadMultipartBundle(baseParams([patternedFile(13 * MIB)])),
     ).rejects.toMatchObject({ status: 409 });
     expect(api.completeUploadSession).not.toHaveBeenCalled();
     expect(api.abortUploadSession).toHaveBeenCalledWith("session-1", "token-1");
@@ -343,7 +352,7 @@ describe("uploadMultipartBundle", () => {
     );
 
     await expect(
-      uploadMultipartBundle(await baseParams([patternedFile(13 * MIB)])),
+      uploadMultipartBundle(baseParams([patternedFile(13 * MIB)])),
     ).rejects.toMatchObject({ status: 400 });
     expect(inFlightSignal?.aborted).toBe(true);
     expect(api.completeUploadSession).not.toHaveBeenCalled();
@@ -353,9 +362,7 @@ describe("uploadMultipartBundle", () => {
     installFakeServer();
     api.completeUploadSession.mockRejectedValueOnce(new ApiError(503, "try later", undefined, "4"));
 
-    await expect(
-      uploadMultipartBundle(await baseParams([patternedFile(64)])),
-    ).resolves.toBeTruthy();
+    await expect(uploadMultipartBundle(baseParams([patternedFile(64)]))).resolves.toBeTruthy();
     expect(api.completeUploadSession).toHaveBeenCalledTimes(2);
     expect(waits.wait).toHaveBeenCalledWith(4000, undefined);
     expect(api.abortUploadSession).not.toHaveBeenCalled();
@@ -367,9 +374,7 @@ describe("uploadMultipartBundle", () => {
       throw new ApiError(429, "rate limit exceeded", undefined, "60");
     });
 
-    await expect(
-      uploadMultipartBundle(await baseParams([patternedFile(64)])),
-    ).resolves.toBeTruthy();
+    await expect(uploadMultipartBundle(baseParams([patternedFile(64)]))).resolves.toBeTruthy();
     // As long as the page is willing to: no more than 30 seconds.
     expect(waits.wait).toHaveBeenCalledWith(30_000, expect.any(AbortSignal));
   });
@@ -392,7 +397,7 @@ describe("uploadMultipartBundle", () => {
     });
 
     await expect(
-      uploadMultipartBundle(await baseParams([patternedFile(13 * MIB)])),
+      uploadMultipartBundle(baseParams([patternedFile(13 * MIB)])),
     ).rejects.toMatchObject({ status: 400 });
   }, 10_000);
 
@@ -413,7 +418,7 @@ describe("uploadMultipartBundle", () => {
       },
     );
 
-    await expect(uploadMultipartBundle(await baseParams([file]))).rejects.toThrow(
+    await expect(uploadMultipartBundle(baseParams([file]))).rejects.toThrow(
       "bundle file changed during encryption",
     );
     expect(inFlightSignal?.aborted).toBe(true);
@@ -425,13 +430,13 @@ describe("uploadMultipartBundle", () => {
       new ApiError(409, "upload session is not pending"),
     );
 
-    await expect(
-      uploadMultipartBundle(await baseParams([patternedFile(64)])),
-    ).rejects.toMatchObject({ status: 409 });
+    await expect(uploadMultipartBundle(baseParams([patternedFile(64)]))).rejects.toMatchObject({
+      status: 409,
+    });
     expect(api.abortUploadSession).toHaveBeenCalledWith("session-1", "token-1");
 
     // A second attempt is a completely new session.
-    await uploadMultipartBundle(await baseParams([patternedFile(64)]));
+    await uploadMultipartBundle(baseParams([patternedFile(64)]));
     expect(api.startUploadSession).toHaveBeenCalledTimes(2);
   });
 
@@ -440,13 +445,13 @@ describe("uploadMultipartBundle", () => {
     api.completeUploadSession.mockRejectedValue(new ApiError(0, "Network error"));
     api.abortUploadSession.mockRejectedValue(new ApiError(409, "upload session already completed"));
     api.deleteSecret.mockResolvedValue(undefined);
-    const params = await baseParams([patternedFile(64)]);
+    const params = baseParams([patternedFile(64)]);
 
     await expect(uploadMultipartBundle(params)).rejects.toMatchObject({ status: 0 });
 
-    const { publicID, metadataToken, deletionToken } = params.baseKeySet.getEncoded();
+    const [{ public_id, metadata_token, deletion_token }] = api.startUploadSession.mock.calls[0];
     await vi.waitFor(() =>
-      expect(api.deleteSecret).toHaveBeenCalledWith(publicID, metadataToken, deletionToken),
+      expect(api.deleteSecret).toHaveBeenCalledWith(public_id, metadata_token, deletion_token),
     );
   });
 
@@ -465,7 +470,7 @@ describe("uploadMultipartBundle", () => {
 
     await expect(
       uploadMultipartBundle({
-        ...(await baseParams([patternedFile(64)])),
+        ...baseParams([patternedFile(64)]),
         signal: controller.signal,
       }),
     ).rejects.toBeInstanceOf(UploadCancelledError);
@@ -483,7 +488,7 @@ describe("uploadMultipartBundle", () => {
 
     await expect(
       uploadMultipartBundle({
-        ...(await baseParams([patternedFile(64)])),
+        ...baseParams([patternedFile(64)]),
         signal: controller.signal,
       }),
     ).rejects.toBeInstanceOf(UploadCancelledError);
@@ -491,20 +496,23 @@ describe("uploadMultipartBundle", () => {
     expect(api.completeUploadSession).not.toHaveBeenCalled();
   });
 
-  it("never repeats a nonce for the same content under the same key", async () => {
+  it("makes new keys for every upload, also of the same file", async () => {
     const server = installFakeServer();
-    const file = patternedFile(64);
-    const keys = await baseParams([file]);
+    const params = baseParams([patternedFile(64)]);
 
-    await uploadMultipartBundle(keys);
-    const first = assembledBlob(server);
-    await uploadMultipartBundle(keys);
-    const second = assembledBlob(server);
+    const first = await uploadMultipartBundle(params);
+    const firstBlob = assembledBlob(server);
+    const second = await uploadMultipartBundle(params);
+    const secondBlob = assembledBlob(server);
 
-    expect(first.length).toBe(second.length);
-    expect(sameBytes(first, second)).toBe(false);
-    for (const blob of [first, second]) {
-      const bundle = await openAssembled(blob, keys.bundleKeySet);
+    expect(second.encoded.shareSecret).not.toBe(first.encoded.shareSecret);
+    expect(secondBlob.length).toBe(firstBlob.length);
+    expect(sameBytes(firstBlob, secondBlob)).toBe(false);
+    for (const [blob, result] of [
+      [firstBlob, first],
+      [secondBlob, second],
+    ] as const) {
+      const bundle = await openAssembled(blob, await keysOf(result));
       expect(bundle.files[0].size).toBe(64);
     }
   });

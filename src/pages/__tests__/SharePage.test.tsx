@@ -1,3 +1,4 @@
+import { KeySet } from "@secretli/format";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { toast } from "sonner";
 import { ApiError } from "../../lib/api";
@@ -16,8 +17,8 @@ vi.mock("../../lib/multipartBundleUpload", async (importOriginal) => {
   const original = await importOriginal<typeof import("../../lib/multipartBundleUpload")>();
   return {
     ...original,
-    uploadMultipartBundle: vi.fn(async (params: { baseKeySet: { getEncoded(): unknown } }) => {
-      const encoded = params.baseKeySet.getEncoded() as { deletionToken: string };
+    uploadMultipartBundle: vi.fn(async () => {
+      const encoded = (await KeySet.generateRandom()).getEncoded();
       return {
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
         encoded,

@@ -34,7 +34,7 @@ vi.mock("../../lib/downloadBatches", () => batches);
 
 const SECRET_TEXT = "the launch code is 0000";
 
-// The page derives the password key with scrypt on the main thread, which is
+// jsdom has no workers, so the page derives the password key itself, which is
 // slow on CI runners; waits that follow a password submit get more time.
 const AFTER_PASSWORD = { timeout: 15_000 };
 

@@ -1,3 +1,4 @@
+import { KeySet } from "@secretli/format";
 import { fireEvent, render, screen } from "@testing-library/react";
 import App from "../App";
 import { uploadMultipartBundle } from "../lib/multipartBundleUpload";
@@ -61,8 +62,8 @@ describe("starting over", () => {
   });
 
   it("the logo and the Share link lead from a new link back to an empty composer", async () => {
-    vi.mocked(uploadMultipartBundle).mockImplementation(async ({ baseKeySet }) => {
-      const encoded = baseKeySet.getEncoded();
+    vi.mocked(uploadMultipartBundle).mockImplementation(async () => {
+      const encoded = (await KeySet.generateRandom()).getEncoded();
       return {
         expires_at: new Date(Date.now() + 3600_000).toISOString(),
         encoded,

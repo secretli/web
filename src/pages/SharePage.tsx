@@ -1,4 +1,3 @@
-import { KeySet } from "@secretli/format";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import Composer, { type ComposeData, type ComposeProgress } from "../components/compose/Composer";
@@ -76,36 +75,25 @@ export default function SharePage() {
 
     const controller = new AbortController();
     abortRef.current = controller;
-    setBusy({ stage: "encrypting" });
+    // Text and files are encrypted chunk by chunk and streamed as multipart
+    // parts alike, so there is a single upload path. Only a real upload is
+    // worth a cancel button; a text is gone before anyone could press it.
+    const cancellable = data.kind === "files";
+    const onCancel = cancellable ? () => controller.abort() : undefined;
+    setBusy({ stage: "encrypting", onCancel });
 
     try {
-      const keySet = await KeySet.generateRandom();
       const hasPassword = data.password.length > 0;
-
-      let encryptKeySet = keySet;
-      if (hasPassword) {
-        const encoded = keySet.getEncoded();
-        encryptKeySet = await KeySet.fromShareSecret(encoded.shareSecret, data.password);
-      }
-
-      // Text and files are encrypted chunk by chunk and streamed as multipart
-      // parts alike, so there is a single upload path. Only a real upload is
-      // worth a cancel button; a text is gone before anyone could press it.
-      const cancellable = data.kind === "files";
-      setBusy({ stage: "uploading", onCancel: cancellable ? () => controller.abort() : undefined });
       const response = await uploadMultipartBundle({
         files,
         secretType: data.kind === "files" ? "bundle" : "text",
-        baseKeySet: keySet,
-        bundleKeySet: encryptKeySet,
-        passwordProtected: hasPassword,
+        password: data.password,
         expiration: data.expiration,
         burnAfterRead: data.burnAfterRead,
         signal: controller.signal,
-        onProgress: (transfer) => {
-          if (!cancellable) return;
-          setBusy({ stage: "uploading", transfer, onCancel: () => controller.abort() });
-        },
+        // The first report comes once the keys are made and the server is ready.
+        onProgress: (transfer) =>
+          setBusy({ stage: "uploading", transfer: cancellable ? transfer : undefined, onCancel }),
       });
 
       setView({
