@@ -50,11 +50,14 @@ With the stack up:
 
 ```bash
 e2e/static-checks.sh          # headers, routing and content types of the image, through the gateway
-pnpm e2e                      # Playwright, with axe accessibility checks on every screen
+pnpm e2e                      # Playwright in Chromium, Firefox and WebKit, with axe accessibility checks
+pnpm e2e --project=firefox    # in one of them
 pnpm e2e:large                # opt-in: a near-limit upload and download, with timing and heap samples
 ```
 
-The browser tests run in parallel. Every test comes from the same address, so the stack's server runs with its rate limits raised (`RATE_LIMIT_MULTIPLIER`, 100 by default; production leaves it unset). CI does all of this against the latest published server image; a weekly workflow runs the large-file test.
+Playwright runs its own builds of the browsers: `pnpm exec playwright install` fetches them. What only one engine offers is skipped in the others, with the reason in the test: the fake camera for the QR scanner and the save dialog for large files exist in Chromium alone. The accessibility checks run in Chromium and WebKit, since axe crashes Playwright's Firefox.
+
+The browser tests run in parallel. Every test comes from the same address, so the stack's server runs with its rate limits raised (`RATE_LIMIT_MULTIPLIER`, 100 by default; production leaves it unset). CI does all of this against the latest published server image, in one job per browser; a weekly workflow runs the large-file test.
 
 CI also runs the whole of Secretli with each change, from [secretli/e2e](https://github.com/secretli/e2e): the server and both clients against this app behind a gateway like production's, including links and codes between the command-line client and the browser. Nothing is published unless it passes.
 
@@ -65,6 +68,8 @@ nginx, unprivileged, on port 8080, built for `linux/amd64` and `linux/arm64`:
 - **Security headers** on every response: a content security policy that allows nothing but this origin, no framing, no referrer, and the camera for this origin only, for the QR scanner.
 - **Caching:** the hashed files under `/assets/` are cached for a year; the index, the service worker and the manifest are revalidated on every load, so a deploy reaches everyone at once.
 - **Routing:** any path that is not a file serves the app's index, which routes in the browser. `/api/` answers with a JSON 404, in case a request ever arrives here instead of at the server. `/healthz` is for the orchestrator's probes.
+- **security.txt:** `/.well-known/security.txt` ([RFC 9116](https://www.rfc-editor.org/rfc/rfc9116)) says whom to tell about a vulnerability. It expires on 2027-12-01; renew the date in `public/.well-known/security.txt` before then.
+- **Base images** are pinned by digest in the `Dockerfile`, each with a tag to read; Renovate updates both.
 
 Every change on `main` that passes CI is published to the GitHub Container Registry as `ghcr.io/secretli/web:main`, `:sha-<commit>` and `:<YYYYMMDD-HHmmss>-<commit>`, with an SBOM, SLSA provenance and a keyless cosign signature:
 

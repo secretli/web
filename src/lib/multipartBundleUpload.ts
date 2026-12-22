@@ -1,16 +1,16 @@
-import type { EncodedKeySet, KeySet, StreamPlan } from "@secretli/format";
-import { cutIntoParts, encryptStream, planStream, sha256Hex } from "@secretli/format";
+import type { EncodedKeySet } from "@secretli/format";
 import {
   ApiError,
   abortUploadSession,
   completeUploadSession,
-  isTransientStatus,
-  MAX_TRANSIENT_ATTEMPTS,
-  retryDelayMs,
+  deleteSecret,
   type StartUploadSessionResponse,
   startUploadSession,
   uploadSessionPart,
+  withTransientRetry,
 } from "./api";
+import type { SecretWork } from "./secretWork";
+import { SecretWorker } from "./secretWorker";
 
 export const MULTIPART_UPLOAD_CONCURRENCY = 3;
 
@@ -25,9 +25,8 @@ export interface MultipartBundleUploadParams {
   readonly files: File[];
   /** Recorded in the encrypted metadata so the reader knows how to present it. */
   readonly secretType: "text" | "bundle";
-  readonly baseKeySet: KeySet;
-  readonly bundleKeySet: KeySet;
-  readonly passwordProtected: boolean;
+  /** Empty when the link needs no password. */
+  readonly password: string;
   readonly expiration: string;
   readonly burnAfterRead: boolean;
   readonly onProgress?: (progress: MultipartUploadProgress) => void;
@@ -66,8 +65,9 @@ export interface MultipartBundleUploadResult {
  * Encrypts the files as one stream, chunk by chunk, and uploads it in parts
  * of exactly the size the server asks for, so neither side ever holds the
  * whole bundle in memory and the parts' sizes say nothing about the files.
- * A failed upload is simply started again with fresh keys; nothing about an
- * attempt is persisted.
+ * The keys are made for this upload and the encryption runs in a worker,
+ * which ends with it. A failed upload is simply started again with fresh
+ * keys; nothing about an attempt is persisted.
  */
 export async function uploadMultipartBundle(
   params: MultipartBundleUploadParams,
@@ -75,21 +75,39 @@ export async function uploadMultipartBundle(
   if (params.files.length === 0) {
     throw new Error("bundle must contain at least one file");
   }
-  throwIfCancelled(params.signal);
+  const { signal } = params;
+  throwIfCancelled(signal);
 
-  // Planned from names and sizes alone: the exact size is known up front.
-  const plan = planStream(params.files);
-  const session = await createUploadSession(params, plan.totalSize);
-  const encoded = params.baseKeySet.getEncoded();
+  const work = new SecretWorker();
+  const stopWork = () => work.close();
+  signal?.addEventListener("abort", stopWork, { once: true });
+  let encoded: EncodedKeySet | undefined;
+  let session: StartUploadSessionResponse | undefined;
 
   try {
-    await encryptAndUploadParts(params, plan, session);
-    throwIfCancelled(params.signal);
+    const secret = await work.seal(params.files, params.secretType, params.password);
+    encoded = secret.encoded;
+    session = await startUploadSession(
+      {
+        public_id: encoded.publicID,
+        metadata_token: encoded.metadataToken,
+        blob_token: secret.blobToken,
+        deletion_token: encoded.deletionToken,
+        encrypted_meta: secret.encryptedMeta,
+        expiration: params.expiration,
+        burn_after_read: params.burnAfterRead,
+        blob_size: secret.totalSize,
+      },
+      signal,
+    );
+    await encryptAndUploadParts(params, work, secret.totalSize, session);
+    throwIfCancelled(signal);
     // The server answers a repeated complete with the same result, so a
     // transient failure here must not throw the whole upload away.
+    const { session_id, upload_token } = session;
     const response = await withTransientRetry(
-      () => completeUploadSession(session.session_id, session.upload_token),
-      params.signal,
+      () => completeUploadSession(session_id, upload_token, signal),
+      signal,
     );
     return {
       expires_at: response.expires_at,
@@ -97,23 +115,28 @@ export async function uploadMultipartBundle(
       deletionToken: encoded.deletionToken,
     };
   } catch (err) {
-    // Whatever went wrong, the partial upload is useless: release it.
-    await abortQuietly(session.session_id, session.upload_token);
-    if (params.signal?.aborted || err instanceof UploadCancelledError) {
+    // Whatever went wrong, the partial upload is useless: release it, without
+    // making anyone wait for a server that may not be there.
+    if (session && encoded) void releaseQuietly(session, encoded);
+    if (signal?.aborted || err instanceof UploadCancelledError) {
       throw new UploadCancelledError();
     }
     throw err;
+  } finally {
+    signal?.removeEventListener("abort", stopWork);
+    work.close();
   }
 }
 
 async function encryptAndUploadParts(
   params: MultipartBundleUploadParams,
-  plan: StreamPlan,
+  work: SecretWork,
+  totalBytes: number,
   session: StartUploadSessionResponse,
 ) {
   const uploader = new UploadQueue(MULTIPART_UPLOAD_CONCURRENCY, params.signal);
   try {
-    await encryptAndQueueParts(params, plan, session, uploader);
+    await encryptAndQueueParts(params, work, totalBytes, session, uploader);
   } finally {
     // After a failure (including one while encrypting), parts still in flight
     // are pointless; after success nothing is left running.
@@ -123,7 +146,8 @@ async function encryptAndUploadParts(
 
 async function encryptAndQueueParts(
   params: MultipartBundleUploadParams,
-  plan: StreamPlan,
+  work: SecretWork,
+  totalBytes: number,
   session: StartUploadSessionResponse,
   uploader: UploadQueue,
 ) {
@@ -145,7 +169,7 @@ async function encryptAndQueueParts(
     let inFlight = 0;
     for (const sent of sending.values()) inFlight += sent;
     params.onProgress({
-      totalBytes: plan.totalSize,
+      totalBytes,
       encryptedBytes,
       sentBytes: uploadedBytes + inFlight,
       uploadedBytes,
@@ -155,30 +179,28 @@ async function encryptAndQueueParts(
   };
   reportProgress(true);
 
-  async function* counted(stream: AsyncIterable<Uint8Array>) {
-    for await (const bytes of stream) {
-      encryptedBytes += bytes.length;
-      reportProgress(false);
-      yield bytes;
-    }
-  }
+  const onEncrypted = (bytes: number) => {
+    encryptedBytes = Math.max(encryptedBytes, bytes);
+    reportProgress(false);
+  };
 
   // Every part but the last is exactly part_size, cut wherever chunks begin
   // and end: part n starts at (n - 1) * part_size.
-  const stream = counted(encryptStream(plan, params.files, params.bundleKeySet));
   let partNumber = 1;
   let offset = 0;
-  for await (const bytes of cutIntoParts(stream, session.part_size)) {
-    throwIfCancelled(params.signal);
+  for (;;) {
+    const sealed = await work.nextPart(session.part_size, { onProgress: onEncrypted });
+    if (!sealed) break;
     // Stop encrypting as soon as any part has failed for good.
     uploader.throwIfFailed();
 
     const number = partNumber;
     const partOffset = offset;
-    const sha256 = await sha256Hex(bytes);
-    const part = new Blob([toArrayBuffer(bytes)], { type: "application/octet-stream" });
+    const { bytes, sha256 } = sealed;
+    const part = new Blob([bytes], { type: "application/octet-stream" });
     partNumber++;
     offset += bytes.length;
+    onEncrypted(offset);
 
     throwIfCancelled(params.signal);
     // Waits while the queue is full, so encryption never runs far ahead.
@@ -221,69 +243,26 @@ async function encryptAndQueueParts(
       reportProgress(true);
     });
   }
-  if (offset !== plan.totalSize) {
+  if (offset !== totalBytes) {
     throw new Error("bundle size mismatch");
   }
 
   await uploader.drain();
 }
 
-async function createUploadSession(
-  params: MultipartBundleUploadParams,
-  blobSize: number,
-): Promise<StartUploadSessionResponse> {
-  const encoded = params.baseKeySet.getEncoded();
-  // The files' names are only in the bundle; the envelope pads itself.
-  const encryptedMeta = await params.baseKeySet.encryptMeta({
-    type: params.secretType,
-    password_protected: params.passwordProtected,
-  });
-  return startUploadSession({
-    public_id: encoded.publicID,
-    metadata_token: encoded.metadataToken,
-    blob_token: params.bundleKeySet.getEncoded().blobToken,
-    deletion_token: encoded.deletionToken,
-    encrypted_meta: encryptedMeta,
-    expiration: params.expiration,
-    burn_after_read: params.burnAfterRead,
-    blob_size: blobSize,
-  });
-}
-
-/** Best-effort abort; the server reaps expired sessions on its own anyway. */
-async function abortQuietly(sessionID: string, uploadToken: string) {
-  try {
-    await abortUploadSession(sessionID, uploadToken);
-  } catch {
-    // ignore
-  }
-}
-
 /**
- * Retries network failures, rate limiting and server errors, waiting as long
- * as the server asks (capped by retryDelayMs). Client errors are final.
- * onRetry hears of each failure that will be retried.
+ * Best-effort abort; the server reaps expired sessions on its own anyway. An
+ * upload that did complete, its answer lost or no longer waited for, is a
+ * secret nobody has the link to: that is deleted.
  */
-async function withTransientRetry<T>(
-  request: () => Promise<T>,
-  signal?: AbortSignal,
-  onRetry?: () => void,
-): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    throwIfCancelled(signal);
-    try {
-      return await request();
-    } catch (err) {
-      if (
-        !(err instanceof ApiError) ||
-        !isTransientStatus(err.status) ||
-        attempt === MAX_TRANSIENT_ATTEMPTS
-      ) {
-        throw err;
-      }
-      onRetry?.();
-      await delay(retryDelayMs(attempt, err.retryAfter), signal);
-    }
+async function releaseQuietly(session: StartUploadSessionResponse, encoded: EncodedKeySet) {
+  try {
+    await abortUploadSession(session.session_id, session.upload_token);
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 409) return;
+    await deleteSecret(encoded.publicID, encoded.metadataToken, encoded.deletionToken).catch(
+      () => {},
+    );
   }
 }
 
@@ -355,27 +334,4 @@ function throwIfCancelled(signal?: AbortSignal) {
   if (signal?.aborted) {
     throw new UploadCancelledError();
   }
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-}
-
-/** Waits, unless the signal fires first: a cancelled upload stops waiting. */
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new UploadCancelledError());
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new UploadCancelledError());
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }

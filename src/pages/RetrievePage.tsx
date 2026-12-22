@@ -3,14 +3,13 @@ import {
   DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES,
   isShareFragment,
   KeySet,
-  type OpenedBundle,
-  openBundle,
+  MAX_BUNDLE_COALESCED_PLAINTEXT_BYTES,
   type SecretMeta,
 } from "@secretli/format";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { Downloading, DownloadProgress } from "../components/retrieve/BundleDownload";
-import BundleDownload from "../components/retrieve/BundleDownload";
+import BundleDownload, { windowClosedMessage } from "../components/retrieve/BundleDownload";
 import LinkPrompt from "../components/retrieve/LinkPrompt";
 import {
   RetrieveError,
@@ -25,15 +24,19 @@ import {
   deleteSecret,
   getSecretMetadata,
   isTransientStatus,
-  type RetrievalSessionResponse,
   retrieveSecretRange,
   type SecretMetadataResponse,
-  startRetrievalSession,
 } from "../lib/api";
+import { inBlocks } from "../lib/blockRanges";
+import { chooseDiskFiles, type DiskFile, isLargeFile } from "../lib/diskFile";
 import { saveFilesSequentially } from "../lib/download";
+import { downloadBatches } from "../lib/downloadBatches";
 import { displayName, downloadName } from "../lib/fileNames";
 import { formatSize } from "../lib/format";
 import { GONE_TITLE, goneMessage } from "../lib/gone";
+import { BlobTokenRejectedError, RetrievalSession } from "../lib/retrievalSession";
+import type { BundleContents } from "../lib/secretWork";
+import { type AbortableHelp, SecretWorker } from "../lib/secretWorker";
 import { textToShow } from "../lib/textPreview";
 
 /** The server has no secret for this link and cannot tell why (see goneMessage). */
@@ -62,14 +65,19 @@ function failed(message: string, owner: boolean): State {
 }
 
 /**
- * Everything derived from the URL fragment. The base key set is derived once
- * and reused; only the blob key depends on a password.
+ * Everything derived from the URL fragment. The keys to the content are the
+ * worker's business; they may depend on a password.
  */
 interface ShareIdentity {
   readonly baseKeySet: KeySet;
   readonly deletionToken: string;
-  /** Needed to re-derive the blob key from a password. */
+  /** Needed to derive the keys to the content. */
   readonly shareSecret: string;
+  /**
+   * Outlives a failure while opening or reading: it must not throw away the
+   * only chance to read a one-time secret.
+   */
+  readonly session: RetrievalSession;
 }
 
 interface DecryptedMeta {
@@ -92,27 +100,15 @@ type State =
   | {
       stage: "bundle-ready";
       identity: ShareIdentity;
-      /** Reads the files through the retrieval session it was opened with. */
-      bundle: OpenedBundle;
-      sessionExpiresAt: string;
+      /** Opened in the worker, which reads it through this session. */
+      bundle: BundleContents;
+      sessionToken: string;
+      /** The size of the encrypted bundle, as the session names it. */
+      blobSize: number;
       burnAfterRead: boolean;
     }
   | { stage: "deleted" }
   | { stage: "error"; title: string; message: string; owner: boolean };
-
-/** The server did not accept the blob token: the link or password is wrong. */
-class BlobTokenRejectedError extends Error {
-  /**
-   * How many more wrong ones the secret takes, when the server said so; at
-   * 0 the server has deleted it.
-   */
-  readonly attemptsLeft?: number;
-
-  constructor(attemptsLeft?: number) {
-    super("The blob token was rejected");
-    this.attemptsLeft = attemptsLeft;
-  }
-}
 
 /** What the password field says after a wrong password. */
 function wrongPassword(attemptsLeft?: number): string {
@@ -157,15 +153,39 @@ export default function RetrievePage() {
   const [deleting, setDeleting] = useState(false);
   const [downloading, setDownloading] = useState<Downloading | null>(null);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  // A range failed for a moment and is being asked for again.
+  const [retrying, setRetrying] = useState(false);
   // Decrypted files stay in memory, so saving one again fetches nothing.
   const [decryptedFiles, setDecryptedFiles] = useState<ReadonlyMap<number, Blob>>(new Map());
+  // What has arrived of large files that aren't complete, in order.
+  const arrivedPartsRef = useRef(new Map<number, Blob[]>());
   const [savedFiles, setSavedFiles] = useState<ReadonlySet<number>>(new Set());
-  // Starting a retrieval session is what burns a burn-after-read share, so a
-  // started session is kept and reused until the server stops accepting it. A
-  // failure while reading must not throw away the only chance to read.
-  const retrievalRef = useRef<{ blobToken: string; session: RetrievalSessionResponse } | null>(
-    null,
+  // When the download window closes; every range read moves it on.
+  const [sessionExpiresAt, setSessionExpiresAt] = useState("");
+  // What the page is opening or downloading, to stop it: transfers keep
+  // trying for a while, and nothing should for a page that is gone.
+  const runningRef = useRef<AbortController | null>(null);
+  // Derives the keys and decrypts, from the first click on; holds the opened
+  // bundle until the page goes.
+  const workerRef = useRef<SecretWorker | null>(null);
+  useEffect(
+    () => () => {
+      runningRef.current?.abort();
+      workerRef.current?.close();
+      workerRef.current = null;
+    },
+    [],
   );
+
+  function worker(): SecretWorker {
+    workerRef.current ??= new SecretWorker();
+    return workerRef.current;
+  }
+
+  function startRunning(): AbortSignal {
+    runningRef.current = new AbortController();
+    return runningRef.current.signal;
+  }
 
   const fetchMetadata = useCallback(async () => {
     const hash = initialHashRef.current;
@@ -206,7 +226,14 @@ export default function RetrievePage() {
 
       setState({
         stage: "confirm",
-        identity: { baseKeySet, deletionToken, shareSecret },
+        identity: {
+          baseKeySet,
+          deletionToken,
+          shareSecret,
+          // The public ID always comes from the share secret; blob access may
+          // be password-derived.
+          session: new RetrievalSession(encoded.publicID, deletionToken || undefined),
+        },
         meta: { serverMeta, clientMeta },
       });
     } catch (err) {
@@ -246,13 +273,16 @@ export default function RetrievePage() {
     const { identity, meta } = state;
 
     setRevealing(true);
+    const signal = startRunning();
     try {
-      const blobKeySet = meta.clientMeta.password_protected
-        ? await KeySet.fromShareSecret(identity.shareSecret, password ?? "")
-        : identity.baseKeySet;
-      await reveal(identity, blobKeySet, meta.clientMeta);
+      const blobToken = await worker().unlock(
+        identity.shareSecret,
+        meta.clientMeta.password_protected ? password : undefined,
+      );
+      await reveal(identity, blobToken, meta.clientMeta, signal);
       return null;
     } catch (err) {
+      if (signal.aborted) return null;
       // Only a rejected blob token means a wrong password. Once the server
       // accepted it the password was right, whatever fails afterwards.
       if (meta.clientMeta.password_protected && err instanceof BlobTokenRejectedError) {
@@ -275,37 +305,32 @@ export default function RetrievePage() {
     }
   }
 
-  async function reveal(identity: ShareIdentity, blobKeySet: KeySet, clientMeta: SecretMeta) {
-    // The public ID always comes from the share secret; blob access may be
-    // password-derived.
-    const publicID = identity.baseKeySet.getEncoded().publicID;
-    const session = await retrievalSession(
-      publicID,
-      blobKeySet.getEncoded().blobToken,
-      identity.deletionToken,
-    );
+  async function reveal(
+    identity: ShareIdentity,
+    blobToken: string,
+    clientMeta: SecretMeta,
+    signal: AbortSignal,
+  ) {
+    const session = await identity.session.open(blobToken, signal);
+    setSessionExpiresAt(session.expires_at);
+    const help = reading(identity, session.session_token, signal);
 
-    let bundle: OpenedBundle;
+    let bundle: BundleContents;
     let textBlob: Blob | undefined;
     try {
       // Text and files share one storage format, so both start the same way.
-      // Opening fetches a small bundle whole, and the opened bundle keeps
-      // what it fetched, so nothing is fetched twice.
-      bundle = await openBundle(
-        (start: number, end: number) =>
-          retrieveSecretRange(publicID, session.session_token, start, end),
-        blobKeySet,
-        session.blob_size,
-      );
+      bundle = await worker().open(session.blob_size, help);
       if (clientMeta.type === "text") {
-        textBlob = await bundle.decryptFile(0);
+        [{ blob: textBlob }] = await worker().decryptFiles([0], undefined, help);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
-        retrievalRef.current = null;
+        identity.session.end();
         throw new RetrievalSessionExpiredError(session.burn_after_read);
       }
       throw err;
+    } finally {
+      setRetrying(false);
     }
 
     if (textBlob !== undefined) {
@@ -321,43 +346,33 @@ export default function RetrievePage() {
     }
 
     setDecryptedFiles(new Map());
+    arrivedPartsRef.current.clear();
     setSavedFiles(new Set());
     setState({
       stage: "bundle-ready",
       identity,
       bundle,
-      sessionExpiresAt: session.expires_at,
+      sessionToken: session.session_token,
+      blobSize: session.blob_size,
       burnAfterRead: session.burn_after_read,
     });
   }
 
-  /** Reuses the session already started with this blob token, if any. */
-  async function retrievalSession(
-    publicID: string,
-    blobToken: string,
-    deletionToken: string,
-  ): Promise<RetrievalSessionResponse> {
-    const kept = retrievalRef.current;
-    if (kept && kept.blobToken === blobToken) {
-      return kept.session;
-    }
-    // The server already accepted a token for this share, and a share has
-    // exactly one: any other token comes from a mistyped password. Asking the
-    // server would only get a 404 once a burn-after-read share is consumed.
-    if (kept) {
-      throw new BlobTokenRejectedError();
-    }
-    try {
-      const session = await startRetrievalSession(publicID, blobToken, deletionToken || undefined);
-      retrievalRef.current = { blobToken, session };
-      return session;
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        const left = err.details?.attempts_left;
-        throw new BlobTokenRejectedError(typeof left === "number" ? left : undefined);
-      }
-      throw err;
-    }
+  /** What the worker needs to read the content: ranges, through this session. */
+  function reading(identity: ShareIdentity, sessionToken: string, signal: AbortSignal) {
+    const { publicID } = identity.baseKeySet.getEncoded();
+    return {
+      signal,
+      fetchRange: async (start: number, end: number) => {
+        const range = await retrieveSecretRange(publicID, sessionToken, start, end, {
+          signal,
+          onSessionExpiry: setSessionExpiresAt,
+          onRetry: () => setRetrying(true),
+        });
+        setRetrying(false);
+        return range;
+      },
+    };
   }
 
   /**
@@ -439,79 +454,157 @@ export default function RetrievePage() {
     const { bundle } = state;
     const unsaved = bundle.files.filter((file) => !savedFiles.has(file.index));
     const wanted = unsaved.length > 0 ? unsaved : bundle.files;
-    const missing = wanted.filter((file) => !decryptedFiles.has(file.index));
-
-    // Already decrypted (for example a browser blocked some of the saves):
-    // just hand the blobs to the browser again.
-    if (missing.length === 0) {
-      await saveDecrypted(wanted, decryptedFiles);
-      return;
-    }
-
-    const totalBytes = missing.reduce((sum, file) => sum + file.size, 0);
-    setDownloading({ kind: "all" });
-    setProgress(downloadProgress(0, totalBytes));
-    try {
-      const decrypted = await bundle.decryptFiles(
-        // Everything, unless some files were decrypted one by one before.
-        missing.length === bundle.files.length ? undefined : missing.map((file) => file.index),
-        {
-          maxCoalescedPlaintextBytes: DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES,
-          onProgress: ({ decryptedBytes }) =>
-            setProgress(downloadProgress(decryptedBytes, totalBytes)),
-        },
-      );
-      const blobs = new Map(decryptedFiles);
-      for (const { entry, blob } of decrypted) blobs.set(entry.index, blob);
-      setDecryptedFiles(blobs);
-      await saveDecrypted(wanted, blobs);
-    } catch (err) {
-      downloadFailed(err, "Failed to download files.");
-    } finally {
-      setDownloading(null);
-      setProgress(null);
-    }
+    await download({ kind: "all" }, wanted, "Failed to download files.");
   }
 
   /** Downloads one file and saves it; one already decrypted is saved again from memory. */
   async function downloadFile(index: number) {
     if (state.stage !== "bundle-ready") return;
-    const { bundle } = state;
-    const file = bundle.files[index];
-    if (decryptedFiles.has(index)) {
-      await saveDecrypted([file], decryptedFiles);
+    const file = state.bundle.files[index];
+    await download(
+      { kind: "file", index },
+      [file],
+      `Failed to download ${displayName(file.name)}.`,
+    );
+  }
+
+  /**
+   * Decrypts those of these files that aren't in memory yet, then saves them
+   * all. Large ones go straight to the disk instead, where the browser can.
+   */
+  async function download(what: Downloading, wanted: readonly BundleEntry[], failure: string) {
+    if (state.stage !== "bundle-ready") return;
+    const { identity, bundle, sessionToken, blobSize, burnAfterRead } = state;
+    // Already decrypted (for example a browser blocked some of the saves):
+    // just hand the blobs to the browser again.
+    const missing = wanted.filter((file) => !decryptedFiles.has(file.index));
+    const blobs = new Map(decryptedFiles);
+    const saveArrived = () => saveDecrypted(wanted, blobs);
+    if (missing.length === 0) {
+      await saveArrived();
       return;
     }
 
-    setDownloading({ kind: "file", index });
-    setProgress(downloadProgress(0, file.size));
+    const totalBytes = missing.reduce((sum, file) => sum + file.size, 0);
+    const signal = startRunning();
+    const { fetchRange } = reading(identity, sessionToken, signal);
+    const help: AbortableHelp = {
+      signal,
+      // Only a file picked out of several is read by itself. Everything, and
+      // the rest of it after a failure, need not tell where a file begins.
+      fetchRange:
+        what.kind === "file" && bundle.files.length > 1
+          ? fetchRange
+          : inBlocks(fetchRange, blobSize),
+    };
+    let diskFiles: Map<number, DiskFile> | null = null;
+    setDownloading(what);
     try {
-      const blob = await bundle.decryptFile(index, {
-        onProgress: ({ decryptedBytes }) =>
-          setProgress(downloadProgress(decryptedBytes, file.size)),
-      });
-      const blobs = new Map(decryptedFiles).set(index, blob);
-      setDecryptedFiles(blobs);
-      await saveDecrypted([file], blobs);
+      diskFiles = await chooseDiskFiles(missing.filter(isLargeFile));
+      if (!diskFiles) return;
+      signal.throwIfAborted();
+
+      let doneBytes = 0;
+      const showProgress = (bytes: number) =>
+        setProgress(downloadProgress(doneBytes + bytes, totalBytes));
+      showProgress(0);
+      for (const batch of downloadBatches(missing)) {
+        const [first] = batch;
+        const diskFile = diskFiles.get(first.index);
+        if (diskFile) {
+          await writeToDisk(first, diskFile, { ...help, onProgress: showProgress });
+          diskFiles.delete(first.index);
+          noteSaved(batch);
+        } else if (isLargeFile(first)) {
+          blobs.set(first.index, await readInPieces(first, { ...help, onProgress: showProgress }));
+        } else {
+          const decrypted = await worker().decryptFiles(
+            batch.map((file) => file.index),
+            what.kind === "all" ? DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES : undefined,
+            { ...help, onProgress: showProgress },
+          );
+          for (const { entry, blob } of decrypted) blobs.set(entry.index, blob);
+        }
+        doneBytes += batch.reduce((sum, file) => sum + file.size, 0);
+        setDecryptedFiles(new Map(blobs));
+        signal.throwIfAborted();
+      }
+      await saveArrived();
     } catch (err) {
-      downloadFailed(err, `Failed to download ${displayName(file.name)}.`);
+      if (signal.aborted) {
+        toast.info("Download cancelled.");
+        return;
+      }
+      // What arrived before the failure isn't lost with it.
+      await saveArrived();
+      downloadFailed(err, failure, burnAfterRead);
     } finally {
       setDownloading(null);
       setProgress(null);
+      setRetrying(false);
+      // Those still here were never finished.
+      for (const diskFile of diskFiles?.values() ?? []) void diskFile.discard();
     }
   }
 
-  /** Saves these files from memory, one after another, and notes them as saved. */
+  /** Reads a file from an offset on, a request at a time, and hands over each piece. */
+  async function readPieces(
+    file: BundleEntry,
+    from: number,
+    help: AbortableHelp,
+    take: (piece: Uint8Array<ArrayBuffer>) => void | Promise<void>,
+  ) {
+    const { onProgress, ...reading } = help;
+    for (let offset = from; offset < file.size; ) {
+      onProgress?.(offset);
+      const length = Math.min(MAX_BUNDLE_COALESCED_PLAINTEXT_BYTES, file.size - offset);
+      await take(await worker().readFile(file.index, offset, length, reading));
+      help.signal?.throwIfAborted();
+      offset += length;
+    }
+    onProgress?.(file.size);
+  }
+
+  async function writeToDisk(file: BundleEntry, diskFile: DiskFile, help: AbortableHelp) {
+    await readPieces(file, 0, help, (piece) => diskFile.write(piece));
+    await diskFile.finish();
+  }
+
+  /**
+   * Collects a large file in memory where it can't go to the disk. Each piece
+   * becomes a Blob at once, which browsers may keep outside the page's memory,
+   * and stays when a later one fails: the next try goes on from there.
+   */
+  async function readInPieces(file: BundleEntry, help: AbortableHelp): Promise<Blob> {
+    const parts = arrivedPartsRef.current.get(file.index) ?? [];
+    arrivedPartsRef.current.set(file.index, parts);
+    const arrived = parts.reduce((sum, part) => sum + part.size, 0);
+    await readPieces(file, arrived, help, (piece) => {
+      parts.push(new Blob([piece]));
+    });
+    arrivedPartsRef.current.delete(file.index);
+    return new Blob(parts, { type: "application/octet-stream" });
+  }
+
+  /** Saves those of these files that are in memory, one after another. */
   async function saveDecrypted(files: readonly BundleEntry[], blobs: ReadonlyMap<number, Blob>) {
+    const here = files.filter((file) => blobs.has(file.index));
+    if (here.length === 0) return;
     await saveFilesSequentially(
-      files.map((file) => ({ name: downloadName(file.name), blob: blobs.get(file.index)! })),
+      here.map((file) => ({ name: downloadName(file.name), blob: blobs.get(file.index)! })),
     );
+    noteSaved(here);
+  }
+
+  function noteSaved(files: readonly BundleEntry[]) {
     setSavedFiles((saved) => new Set([...saved, ...files.map((file) => file.index)]));
   }
 
-  function downloadFailed(err: unknown, message: string) {
+  function downloadFailed(err: unknown, message: string, burnAfterRead: boolean) {
     if (err instanceof ApiError && err.status === 403) {
-      toast.error("The download window has expired. Open the link again to restart.");
+      // The server ended the session, whatever the countdown still says.
+      setSessionExpiresAt(new Date().toISOString());
+      toast.error(windowClosedMessage(burnAfterRead));
     } else {
       toast.error(err instanceof ApiError ? err.message : message);
     }
@@ -556,16 +649,18 @@ export default function RetrievePage() {
         <BundleDownload
           files={state.bundle.files}
           totalSize={state.bundle.totalSize}
-          sessionExpiresAt={state.sessionExpiresAt}
+          sessionExpiresAt={sessionExpiresAt}
           burnAfterRead={state.burnAfterRead}
           downloading={downloading}
           progress={progress}
+          retrying={retrying}
           decryptedFiles={decryptedFiles}
           savedFiles={savedFiles}
           canDelete={Boolean(state.identity.deletionToken) && !state.burnAfterRead}
           deleting={deleting}
           onDownloadAll={downloadAll}
           onDownloadFile={downloadFile}
+          onCancel={() => runningRef.current?.abort()}
           onDelete={() => handleDelete(state.identity)}
         />
       );

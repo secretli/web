@@ -37,10 +37,16 @@ jobs:
       - run: pnpm audit --prod --audit-level high
 
   # The web image and the server behind a gateway that splits /api/ from the
-  # rest, as in production, driven by a browser and by the command-line client.
+  # rest, as in production, driven by each of the three browser engines: one
+  # job per engine, side by side.
   e2e:
+    name: e2e (${{ matrix.browser }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -67,14 +73,17 @@ jobs:
         id: playwright-version
         run: echo "version=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Playwright browsers
+      - name: Cache Playwright browser
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ steps.playwright-version.outputs.version }}
+          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright-version.outputs.version }}
 
+      # The runner lacks some of the system libraries WebKit needs. The others
+      # do without: apt-get can hang on a stalled mirror.
       - name: Install Playwright browser
-        run: pnpm exec playwright install chromium
+        timeout-minutes: 10
+        run: pnpm exec playwright install ${{ matrix.browser == 'webkit' && '--with-deps' || '' }} ${{ matrix.browser }}
 
       # The stack comes from secretli/e2e: this app's image, built here, and
       # the latest published server image with raised rate limits.
@@ -94,7 +103,7 @@ jobs:
         run: e2e/static-checks.sh
 
       - name: Playwright
-        run: pnpm e2e
+        run: pnpm e2e --project=${{ matrix.browser }}
 
       # The web container logs no requests: a line would hold the visitor's
       # address, user agent and the full request. The runs above made plenty.

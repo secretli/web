@@ -13,10 +13,10 @@ export default defineConfig({
     headless: true,
     acceptDownloads: true,
   },
+  // The engines of every browser in use; --project=<name> runs one of them.
   projects: [
-    {
-      name: "chromium",
-      use: { browserName: "chromium" },
-    },
+    { name: "chromium", use: { browserName: "chromium" } },
+    { name: "firefox", use: { browserName: "firefox" } },
+    { name: "webkit", use: { browserName: "webkit" } },
   ],
 });

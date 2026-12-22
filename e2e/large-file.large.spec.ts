@@ -41,6 +41,13 @@ test.describe("Large-file performance", () => {
   }, testInfo) => {
     test.skip(browserName !== "chromium", "heap sampling currently uses Chromium CDP");
 
+    // No test can click the browser's save dialog, so the file is collected
+    // in memory, as in browsers without it: the harder way.
+    // large-download.spec.ts covers writing to the disk.
+    await page.addInitScript(() => {
+      delete (window as { showSaveFilePicker?: unknown }).showSaveFilePicker;
+    });
+
     const sizeMiB = parseSizeMiB();
     const sizeBytes = sizeMiB * MIB;
     const filename = `secretli-large-${sizeMiB}MiB.bin`;

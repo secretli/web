@@ -18,9 +18,19 @@ import {
   type StartUploadSessionParams,
   startRetrievalSession,
   startUploadSession,
+  TRANSFER_PATIENCE_MS,
   TRANSFER_VERSION,
   uploadSessionPart,
+  withTransientRetry,
 } from "../api";
+
+// Records how long the retries would wait, without waiting.
+const waits = vi.hoisted(() => ({ wait: vi.fn(async (_ms: number, _signal?: AbortSignal) => {}) }));
+vi.mock("../wait", () => waits);
+
+beforeEach(() => {
+  waits.wait.mockClear();
+});
 
 describe("ApiError", () => {
   it("has correct name, status, and message", () => {
@@ -96,6 +106,75 @@ describe("request helper (via deleteSecret)", () => {
   });
 });
 
+describe("withTransientRetry", () => {
+  const waited = () => waits.wait.mock.calls.map(([ms]) => ms);
+
+  it("waits longer each time, up to 8 seconds, for about 30 seconds in all", async () => {
+    const attempt = vi.fn(async () => {
+      throw new ApiError(0, "Network error");
+    });
+    const onRetry = vi.fn();
+
+    await expect(withTransientRetry(attempt, undefined, onRetry)).rejects.toMatchObject({
+      status: 0,
+    });
+
+    expect(waited()).toEqual([250, 500, 1000, 2000, 4000, 8000, 8000, 8000]);
+    expect(attempt).toHaveBeenCalledTimes(9);
+    // The last failure is final, so nobody is told it will be retried.
+    expect(onRetry).toHaveBeenCalledTimes(8);
+  });
+
+  it("waits as long as the server asks, but never less than it would by itself", async () => {
+    const answers = ["5", "0", "garbage", undefined];
+    const attempt = vi.fn(async () => {
+      if (answers.length === 0) return "done";
+      throw new ApiError(503, "busy", undefined, answers.shift());
+    });
+
+    await expect(withTransientRetry(attempt)).resolves.toBe("done");
+
+    expect(waited()).toEqual([5000, 500, 1000, 2000]);
+  });
+
+  it("gives three tries even when the server asks for long waits", async () => {
+    const attempt = vi.fn(async () => {
+      throw new ApiError(429, "slow down", undefined, "60");
+    });
+
+    await expect(withTransientRetry(attempt)).rejects.toMatchObject({ status: 429 });
+
+    expect(waited()).toEqual([TRANSFER_PATIENCE_MS, TRANSFER_PATIENCE_MS]);
+    expect(attempt).toHaveBeenCalledTimes(MAX_TRANSIENT_ATTEMPTS);
+  });
+
+  it("takes a client error, or anything else, for final", async () => {
+    for (const err of [new ApiError(403, "no"), new Error("a bug")]) {
+      const attempt = vi.fn(async () => {
+        throw err;
+      });
+      await expect(withTransientRetry(attempt)).rejects.toBe(err);
+      expect(attempt).toHaveBeenCalledTimes(1);
+    }
+    expect(waits.wait).not.toHaveBeenCalled();
+  });
+
+  it("tries nothing more once aborted, and hands the signal to the waits", async () => {
+    const controller = new AbortController();
+    const attempt = vi.fn(async () => {
+      controller.abort();
+      throw new ApiError(0, "Network error");
+    });
+
+    await expect(withTransientRetry(attempt, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(waits.wait).toHaveBeenCalledWith(250, controller.signal);
+  });
+});
+
 describe("retrieval sessions", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -112,12 +191,43 @@ describe("retrieval sessions", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(JSON.stringify(response), { status: 201 }));
 
-    await expect(startRetrievalSession("pub-id", "blob-token")).resolves.toEqual(response);
+    await expect(startRetrievalSession("pub-id", "blob-token", "chosen")).resolves.toEqual(
+      response,
+    );
     const call = fetchSpy.mock.calls[0];
     expect(call[0]).toBe("/api/v1/secrets/pub-id/retrieval-session");
     expect(call[1]).toEqual(expect.objectContaining({ method: "POST" }));
     expectHeader(call[1], "X-Blob-Token", "blob-token");
+    expectHeader(call[1], "X-Session-Token", "chosen");
     expectHeader(call[1], "X-Request-ID");
+    expect(new Headers(call[1]?.headers).has("X-Deletion-Token")).toBe(false);
+  });
+
+  it("asks again with the same session token when the answer to an opening is lost", async () => {
+    const response = { session_token: "chosen", blob_size: 123 };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new TypeError("connection reset"))
+      .mockResolvedValueOnce(new Response("oops", { status: 502 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(response), { status: 201 }));
+
+    await expect(startRetrievalSession("pub-id", "blob-token", "chosen")).resolves.toEqual(
+      response,
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetchSpy.mock.calls) expectHeader(init, "X-Session-Token", "chosen");
+  });
+
+  it.each([400, 403, 404, 409])("takes a %s to an opening for an answer", async (status) => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ error: "no" }), { status }));
+
+    await expect(startRetrievalSession("pub-id", "blob-token", "chosen")).rejects.toMatchObject({
+      status,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it("sends the deletion token along when the owner opens their own secret", async () => {
@@ -125,7 +235,7 @@ describe("retrieval sessions", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(JSON.stringify({}), { status: 201 }));
 
-    await startRetrievalSession("pub-id", "blob-token", "deletion-token");
+    await startRetrievalSession("pub-id", "blob-token", "chosen", "deletion-token");
 
     expectHeader(fetchSpy.mock.calls[0][1], "X-Blob-Token", "blob-token");
     expectHeader(fetchSpy.mock.calls[0][1], "X-Deletion-Token", "deletion-token");
@@ -150,6 +260,44 @@ describe("retrieval sessions", () => {
     expectHeader(call[1], "X-Request-ID");
   });
 
+  it("tells the session's new end as soon as a range answers", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    let sendBody = () => {};
+    const body = new ReadableStream({
+      start(controller) {
+        sendBody = () => {
+          controller.enqueue(bytes);
+          controller.close();
+        };
+      },
+    });
+    const end = "2026-12-22T12:30:00Z";
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(body, { status: 206, headers: { "X-Session-Expires-At": end } }),
+    );
+    const onSessionExpiry = vi.fn();
+
+    const range = retrieveSecretRange("pub-id", "session-token", 0, 2, { onSessionExpiry });
+    await vi.waitFor(() => expect(onSessionExpiry).toHaveBeenCalledWith(end));
+    sendBody();
+    await expect(range).resolves.toEqual(bytes);
+  });
+
+  it.each([undefined, "", "soon"])(
+    "says nothing about the session's end when the server doesn't (%s)",
+    async (value) => {
+      const headers = value === undefined ? undefined : { "X-Session-Expires-At": value };
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(new Uint8Array([1]), { status: 206, headers }),
+      );
+      const onSessionExpiry = vi.fn();
+
+      await retrieveSecretRange("pub-id", "session-token", 0, 0, { onSessionExpiry });
+
+      expect(onSessionExpiry).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects non-partial range responses", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(new Uint8Array([1, 2, 3])));
 
@@ -166,9 +314,11 @@ describe("retrieval sessions", () => {
       .mockResolvedValueOnce(new Response("oops", { status: 503, headers: { "Retry-After": "0" } }))
       .mockResolvedValueOnce(new Response(new Uint8Array([9, 8, 7]), { status: 206 }));
 
-    const result = await retrieveSecretRange("pub-id", "session-token", 0, 2);
+    const onRetry = vi.fn();
+    const result = await retrieveSecretRange("pub-id", "session-token", 0, 2, { onRetry });
     expect(result).toEqual(new Uint8Array([9, 8, 7]));
     expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(onRetry).toHaveBeenCalledTimes(2);
   });
 
   it("retries a range request whose body was cut off", async () => {
@@ -200,15 +350,22 @@ describe("retrieval sessions", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("gives up after the last transient attempt", async () => {
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response("busy", { status: 429, headers: { "Retry-After": "0" } }));
+  it("stops a range request that is aborted while it runs", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("aborted", "AbortError")),
+          );
+        }),
+    );
+    const controller = new AbortController();
 
-    await expect(retrieveSecretRange("pub-id", "session-token", 0, 2)).rejects.toMatchObject({
-      status: 429,
+    const range = retrieveSecretRange("pub-id", "session-token", 0, 2, {
+      signal: controller.signal,
     });
-    expect(fetchSpy).toHaveBeenCalledTimes(MAX_TRANSIENT_ATTEMPTS);
+    controller.abort();
+    await expect(range).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("carries the server's Retry-After on the error", async () => {
@@ -219,6 +376,7 @@ describe("retrieval sessions", () => {
       }),
     );
 
+    // Quick requests don't retry by themselves: whoever sends one may.
     await expect(completeUploadSession("session", "token")).rejects.toMatchObject({
       status: 429,
       retryAfter: "60",

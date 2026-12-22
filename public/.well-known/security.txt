@@ -1,0 +1,3 @@
+Contact: mailto:patrick@pscheid.dev
+Expires: 2027-12-01T00:00:00Z
+Canonical: https://secretli.app/.well-known/security.txt

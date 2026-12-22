@@ -37,10 +37,33 @@ asset="$(curl -fsS "$BASE/" | grep -o '/assets/index-[^"]*\.js' | head -1)"
 [ -n "$asset" ] || fail "no script asset in the index"
 [ "$(header "$asset" cache-control)" = "public, max-age=31536000, immutable" ] || fail "assets must be cached for good"
 [ "$(header "$asset" content-security-policy)" = "$csp" ] || fail "headers on assets"
+# The worker that encrypts is a file of its own, named only in the script; its
+# own headers decide what it may load.
+worker="$(curl -fsS "$BASE$asset" | grep -o '/assets/secretWork\.worker-[^"`'"'"']*\.js' | head -1)"
+[ -n "$worker" ] || fail "no worker script in $asset"
+case "$(header "$worker" content-type)" in
+  application/javascript* | text/javascript*) ;;
+  *) fail "content type of the worker: $(header "$worker" content-type)" ;;
+esac
+[ "$(header "$worker" content-security-policy)" = "$csp" ] || fail "headers on the worker"
 [ "$(status /assets/no-such-file.js)" = 404 ] || fail "a missing asset must be a 404, not the index"
 pass "hashed assets are cached for good, missing ones are 404s"
 
 [ "$(header /sw.js cache-control)" = no-cache ] || fail "the service worker must be revalidated"
 pass "the service worker is revalidated"
+
+[ "$(status /.well-known/security.txt)" = 200 ] || fail "security.txt is missing"
+[ "$(header /.well-known/security.txt content-type)" = "text/plain; charset=utf-8" ] || fail "content type of security.txt"
+[ "$(header /.well-known/security.txt content-security-policy)" = "$csp" ] || fail "headers on security.txt"
+security="$(curl -fsS "$BASE/.well-known/security.txt")"
+# Only that the fields are there and well-formed. When it expires is no test's
+# business: a build must not start to fail by date.
+for field in \
+  'Contact: mailto:[^ ]+@[^ ]+' \
+  'Expires: [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' \
+  'Canonical: https://secretli\.app/\.well-known/security\.txt'; do
+  [ "$(grep -cE "^$field\$" <<<"$security")" = 1 ] || fail "security.txt needs one line like: $field"
+done
+pass "security.txt is served as text with its three fields"
 
 echo "all static checks passed against $BASE"
