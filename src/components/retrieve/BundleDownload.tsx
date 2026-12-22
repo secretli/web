@@ -11,6 +11,7 @@ import Note from "../ui/Note";
 import PageTitle from "../ui/PageTitle";
 import ProgressRow from "../ui/ProgressRow";
 import { textButtonClass } from "../ui/styles";
+import TextButton from "../ui/TextButton";
 import DeleteShareButton from "./DeleteShareButton";
 
 /** 0..1 of the files decrypted so far, with a label like "4.0 MB / 10.0 MB". */
@@ -57,6 +58,8 @@ interface BundleDownloadProps {
   burnAfterRead: boolean;
   downloading: Downloading | null;
   progress: DownloadProgress | null;
+  /** A range failed for a moment and is being asked for again. */
+  retrying: boolean;
   /** The files decrypted so far, by index: saving them again fetches nothing. */
   decryptedFiles: ReadonlyMap<number, Blob>;
   /** The files handed to the browser at least once, by index. */
@@ -65,6 +68,7 @@ interface BundleDownloadProps {
   deleting: boolean;
   onDownloadAll: () => void;
   onDownloadFile: (index: number) => void;
+  onCancel: () => void;
   onDelete: () => void;
 }
 
@@ -76,12 +80,14 @@ export default function BundleDownload({
   burnAfterRead,
   downloading,
   progress,
+  retrying,
   decryptedFiles,
   savedFiles,
   canDelete,
   deleting,
   onDownloadAll,
   onDownloadFile,
+  onCancel,
   onDelete,
 }: BundleDownloadProps) {
   const isMulti = files.length > 1;
@@ -204,8 +210,19 @@ export default function BundleDownload({
         </div>
         {downloading && (
           <ProgressRow
-            label={progress ? `Decrypting · ${progress.label}` : "Reading the encrypted data…"}
+            label={
+              retrying
+                ? "A part didn't go through. Trying it again…"
+                : progress
+                  ? `Decrypting · ${progress.label}`
+                  : "Reading the encrypted data…"
+            }
             fraction={progress?.fraction}
+            action={
+              <TextButton tone="danger" onClick={onCancel}>
+                Cancel download
+              </TextButton>
+            }
           />
         )}
       </div>

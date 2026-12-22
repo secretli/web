@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
   uploadSessionPart: vi.fn(),
   completeUploadSession: vi.fn(),
   abortUploadSession: vi.fn(),
+  deleteSecret: vi.fn(),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -432,6 +433,43 @@ describe("uploadMultipartBundle", () => {
     // A second attempt is a completely new session.
     await uploadMultipartBundle(await baseParams([patternedFile(64)]));
     expect(api.startUploadSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("deletes a secret that was completed without anyone hearing of it", async () => {
+    installFakeServer();
+    api.completeUploadSession.mockRejectedValue(new ApiError(0, "Network error"));
+    api.abortUploadSession.mockRejectedValue(new ApiError(409, "upload session already completed"));
+    api.deleteSecret.mockResolvedValue(undefined);
+    const params = await baseParams([patternedFile(64)]);
+
+    await expect(uploadMultipartBundle(params)).rejects.toMatchObject({ status: 0 });
+
+    const { publicID, metadataToken, deletionToken } = params.baseKeySet.getEncoded();
+    await vi.waitFor(() =>
+      expect(api.deleteSecret).toHaveBeenCalledWith(publicID, metadataToken, deletionToken),
+    );
+  });
+
+  it("can be cancelled while the server completes the upload, or doesn't answer", async () => {
+    installFakeServer();
+    const controller = new AbortController();
+    api.completeUploadSession.mockImplementation(
+      (_session, _token, signal: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          controller.abort();
+        }),
+    );
+    // Nor does cancelling wait for the server to release the session.
+    api.abortUploadSession.mockImplementation(() => new Promise(() => {}));
+
+    await expect(
+      uploadMultipartBundle({
+        ...(await baseParams([patternedFile(64)])),
+        signal: controller.signal,
+      }),
+    ).rejects.toBeInstanceOf(UploadCancelledError);
+    expect(api.abortUploadSession).toHaveBeenCalledWith("session-1", "token-1");
   });
 
   it("aborts the server session and reports cancellation when cancelled", async () => {

@@ -71,6 +71,7 @@ describe("RetrievalSession", () => {
       RIGHT,
       expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
       "deletion-token",
+      undefined,
     );
   });
 

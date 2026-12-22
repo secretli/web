@@ -1,4 +1,4 @@
-import { createStreamBundle, KeySet, type SecretMeta } from "@secretli/format";
+import { type BundleEntry, createStreamBundle, KeySet, type SecretMeta } from "@secretli/format";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { ApiError, type RangeOptions, type RetrievalSessionResponse } from "../../lib/api";
@@ -16,7 +16,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
   return { ...original, ...api };
 });
 
-vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() } }));
 
 // jsdom can't hand a file to a download; what the page saves is recorded instead.
 const download = vi.hoisted(() => ({
@@ -25,6 +25,12 @@ const download = vi.hoisted(() => ({
 }));
 
 vi.mock("../../lib/download", () => download);
+
+const batches = vi.hoisted(() => ({
+  downloadBatches: vi.fn((files: readonly BundleEntry[]): BundleEntry[][] => [[...files]]),
+}));
+
+vi.mock("../../lib/downloadBatches", () => batches);
 
 const SECRET_TEXT = "the launch code is 0000";
 
@@ -181,8 +187,9 @@ describe("RetrievePage", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Reveal secret" }));
     expect(await screen.findByText(SECRET_TEXT)).toBeTruthy();
+    // The same tokens; only the signal is another.
     const [lost, again] = api.startRetrievalSession.mock.calls;
-    expect(again).toEqual(lost);
+    expect(again.slice(0, 3)).toEqual(lost.slice(0, 3));
   });
 
   it("starts a new session once the kept one has expired", async () => {
@@ -531,6 +538,7 @@ describe("RetrievePage", () => {
       expect.any(String),
       expect.any(String),
       "D".repeat(43),
+      expect.any(AbortSignal),
     );
   });
 
@@ -659,6 +667,81 @@ describe("RetrievePage", () => {
           "Saved. If your browser blocked one of them, use the button next to that file.",
         ),
       ).toBeTruthy();
+    });
+
+    /** Three files read one after another, of which the last can't be read. */
+    async function showLargeFilesAndFailTheLast(error: Error) {
+      const size = 1024 * 1024;
+      await publishFiles({ "a.bin": "a".repeat(size), "b.bin": "b".repeat(size), "c.bin": "c" });
+      // Batches of one file each, instead of files of tens of megabytes.
+      batches.downloadBatches.mockImplementation((files) => files.map((file) => [file]));
+      render(<RetrievePage />);
+      await showFiles();
+      const answer = api.retrieveSecretRange.getMockImplementation();
+      api.retrieveSecretRange.mockImplementation(async (...args) => {
+        if (args[2] > 1.9 * size) throw error;
+        return answer?.(...args);
+      });
+      return () => api.retrieveSecretRange.mockImplementation(answer ?? vi.fn());
+    }
+
+    it("saves the files that arrived when a later one fails, then only the rest", async () => {
+      const recover = await showLargeFilesAndFailTheLast(new ApiError(503, "storage unavailable"));
+
+      await clickAndWaitForSave("Download files");
+      expect((await lastSaved()).map(([name]) => name)).toEqual(["a.bin", "b.bin"]);
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith("storage unavailable"));
+
+      recover();
+      await screen.findByRole("button", { name: "Save a.bin again" });
+      await clickAndWaitForSave("Download the rest");
+      expect(await lastSaved()).toEqual([["c.bin", "c"]]);
+    });
+
+    it("says that a part is tried again, and stops when the download is cancelled", async () => {
+      await publishFiles({ "big.bin": "b".repeat(2 * 1024 * 1024) });
+      render(<RetrievePage />);
+      await showFiles();
+      const answer = api.retrieveSecretRange.getMockImplementation();
+      // Offline: the range is retried until the download is cancelled.
+      api.retrieveSecretRange.mockImplementation(
+        (_id, _token, _start, _end, { signal, onRetry }: RangeOptions) =>
+          new Promise((_resolve, reject) => {
+            onRetry?.();
+            signal?.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          }),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Download file" }));
+      expect(await screen.findByText("A part didn't go through. Trying it again…")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel download" }));
+
+      await waitFor(() => expect(toast.info).toHaveBeenCalledWith("Download cancelled."));
+      expect(screen.queryByText(/Trying it again/)).toBeNull();
+      expect(download.saveFilesSequentially).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+
+      // Nothing is used up: the download can start again.
+      api.retrieveSecretRange.mockImplementation(answer ?? vi.fn());
+      await clickAndWaitForSave("Download file");
+      expect((await lastSaved())[0][0]).toBe("big.bin");
+    });
+
+    it("stops whatever it is reading when the page goes", async () => {
+      await publishFiles(FILES);
+      let signal: AbortSignal | undefined;
+      api.retrieveSecretRange.mockImplementation((_id, _token, _start, _end, options) => {
+        signal = options.signal;
+        return new Promise(() => {});
+      });
+      const { unmount } = render(<RetrievePage />);
+      fireEvent.click(await screen.findByRole("button", { name: "Show the files" }));
+      await waitFor(() => expect(signal?.aborted).toBe(false));
+
+      unmount();
+      expect(signal?.aborted).toBe(true);
     });
 
     it("gives a bundle of one file a single download button", async () => {

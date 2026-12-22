@@ -18,12 +18,14 @@ function renderFiles(count: number, props: Partial<ComponentProps<typeof BundleD
       burnAfterRead={false}
       downloading={null}
       progress={null}
+      retrying={false}
       decryptedFiles={new Map()}
       savedFiles={new Set()}
       canDelete={false}
       deleting={false}
       onDownloadAll={vi.fn()}
       onDownloadFile={vi.fn()}
+      onCancel={vi.fn()}
       onDelete={vi.fn()}
       {...props}
     />,

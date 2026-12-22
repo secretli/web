@@ -1,5 +1,6 @@
 import {
   type BundleEntry,
+  type DecryptFilesOptions,
   DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES,
   isShareFragment,
   KeySet,
@@ -29,6 +30,7 @@ import {
   type SecretMetadataResponse,
 } from "../lib/api";
 import { saveFilesSequentially } from "../lib/download";
+import { downloadBatches } from "../lib/downloadBatches";
 import { displayName, downloadName } from "../lib/fileNames";
 import { formatSize } from "../lib/format";
 import { GONE_TITLE, goneMessage } from "../lib/gone";
@@ -146,11 +148,22 @@ export default function RetrievePage() {
   const [deleting, setDeleting] = useState(false);
   const [downloading, setDownloading] = useState<Downloading | null>(null);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  // A range failed for a moment and is being asked for again.
+  const [retrying, setRetrying] = useState(false);
   // Decrypted files stay in memory, so saving one again fetches nothing.
   const [decryptedFiles, setDecryptedFiles] = useState<ReadonlyMap<number, Blob>>(new Map());
   const [savedFiles, setSavedFiles] = useState<ReadonlySet<number>>(new Set());
   // When the download window closes; every range read moves it on.
   const [sessionExpiresAt, setSessionExpiresAt] = useState("");
+  // What the page is opening or downloading, to stop it: transfers keep
+  // trying for a while, and nothing should for a page that is gone.
+  const runningRef = useRef<AbortController | null>(null);
+  useEffect(() => () => runningRef.current?.abort(), []);
+
+  function startRunning(): AbortSignal {
+    runningRef.current = new AbortController();
+    return runningRef.current.signal;
+  }
 
   const fetchMetadata = useCallback(async () => {
     const hash = initialHashRef.current;
@@ -238,13 +251,15 @@ export default function RetrievePage() {
     const { identity, meta } = state;
 
     setRevealing(true);
+    const signal = startRunning();
     try {
       const blobKeySet = meta.clientMeta.password_protected
         ? await KeySet.fromShareSecret(identity.shareSecret, password ?? "")
         : identity.baseKeySet;
-      await reveal(identity, blobKeySet, meta.clientMeta);
+      await reveal(identity, blobKeySet, meta.clientMeta, signal);
       return null;
     } catch (err) {
+      if (signal.aborted) return null;
       // Only a rejected blob token means a wrong password. Once the server
       // accepted it the password was right, whatever fails afterwards.
       if (meta.clientMeta.password_protected && err instanceof BlobTokenRejectedError) {
@@ -267,9 +282,14 @@ export default function RetrievePage() {
     }
   }
 
-  async function reveal(identity: ShareIdentity, blobKeySet: KeySet, clientMeta: SecretMeta) {
+  async function reveal(
+    identity: ShareIdentity,
+    blobKeySet: KeySet,
+    clientMeta: SecretMeta,
+    signal: AbortSignal,
+  ) {
     const publicID = identity.baseKeySet.getEncoded().publicID;
-    const session = await identity.session.open(blobKeySet.getEncoded().blobToken);
+    const session = await identity.session.open(blobKeySet.getEncoded().blobToken, signal);
     setSessionExpiresAt(session.expires_at);
 
     let bundle: OpenedBundle;
@@ -279,10 +299,16 @@ export default function RetrievePage() {
       // Opening fetches a small bundle whole, and the opened bundle keeps
       // what it fetched, so nothing is fetched twice.
       bundle = await openBundle(
-        (start: number, end: number) =>
-          retrieveSecretRange(publicID, session.session_token, start, end, {
+        async (start: number, end: number) => {
+          const range = await retrieveSecretRange(publicID, session.session_token, start, end, {
+            // The bundle outlives its opening: each download has its own signal.
+            signal: runningRef.current?.signal,
             onSessionExpiry: setSessionExpiresAt,
-          }),
+            onRetry: () => setRetrying(true),
+          });
+          setRetrying(false);
+          return range;
+        },
         blobKeySet,
         session.blob_size,
       );
@@ -398,65 +424,71 @@ export default function RetrievePage() {
     const { bundle } = state;
     const unsaved = bundle.files.filter((file) => !savedFiles.has(file.index));
     const wanted = unsaved.length > 0 ? unsaved : bundle.files;
-    const missing = wanted.filter((file) => !decryptedFiles.has(file.index));
-
-    // Already decrypted (for example a browser blocked some of the saves):
-    // just hand the blobs to the browser again.
-    if (missing.length === 0) {
-      await saveDecrypted(wanted, decryptedFiles);
-      return;
-    }
-
-    const totalBytes = missing.reduce((sum, file) => sum + file.size, 0);
-    setDownloading({ kind: "all" });
-    setProgress(downloadProgress(0, totalBytes));
-    try {
-      const decrypted = await bundle.decryptFiles(
-        // Everything, unless some files were decrypted one by one before.
-        missing.length === bundle.files.length ? undefined : missing.map((file) => file.index),
-        {
-          maxCoalescedPlaintextBytes: DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES,
-          onProgress: ({ decryptedBytes }) =>
-            setProgress(downloadProgress(decryptedBytes, totalBytes)),
-        },
-      );
-      const blobs = new Map(decryptedFiles);
-      for (const { entry, blob } of decrypted) blobs.set(entry.index, blob);
-      setDecryptedFiles(blobs);
-      await saveDecrypted(wanted, blobs);
-    } catch (err) {
-      downloadFailed(err, "Failed to download files.");
-    } finally {
-      setDownloading(null);
-      setProgress(null);
-    }
+    await download({ kind: "all" }, wanted, "Failed to download files.");
   }
 
   /** Downloads one file and saves it; one already decrypted is saved again from memory. */
   async function downloadFile(index: number) {
     if (state.stage !== "bundle-ready") return;
+    const file = state.bundle.files[index];
+    await download(
+      { kind: "file", index },
+      [file],
+      `Failed to download ${displayName(file.name)}.`,
+    );
+  }
+
+  /** Decrypts those of these files that aren't in memory yet, then saves them all. */
+  async function download(what: Downloading, wanted: readonly BundleEntry[], failure: string) {
+    if (state.stage !== "bundle-ready") return;
     const { bundle } = state;
-    const file = bundle.files[index];
-    if (decryptedFiles.has(index)) {
-      await saveDecrypted([file], decryptedFiles);
+    // Already decrypted (for example a browser blocked some of the saves):
+    // just hand the blobs to the browser again.
+    const missing = wanted.filter((file) => !decryptedFiles.has(file.index));
+    const blobs = new Map(decryptedFiles);
+    if (missing.length === 0) {
+      await saveDecrypted(wanted, blobs);
       return;
     }
 
-    setDownloading({ kind: "file", index });
-    setProgress(downloadProgress(0, file.size));
+    const totalBytes = missing.reduce((sum, file) => sum + file.size, 0);
+    const signal = startRunning();
+    setDownloading(what);
+    setProgress(downloadProgress(0, totalBytes));
     try {
-      const blob = await bundle.decryptFile(index, {
-        onProgress: ({ decryptedBytes }) =>
-          setProgress(downloadProgress(decryptedBytes, file.size)),
-      });
-      const blobs = new Map(decryptedFiles).set(index, blob);
-      setDecryptedFiles(blobs);
-      await saveDecrypted([file], blobs);
+      let doneBytes = 0;
+      for (const batch of downloadBatches(missing)) {
+        const options: DecryptFilesOptions = {
+          maxCoalescedPlaintextBytes:
+            what.kind === "all" ? DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES : undefined,
+          onProgress: ({ decryptedBytes }) =>
+            setProgress(downloadProgress(doneBytes + decryptedBytes, totalBytes)),
+        };
+        const decrypted = await bundle.decryptFiles(
+          batch.map((file) => file.index),
+          options,
+        );
+        for (const { entry, blob } of decrypted) {
+          blobs.set(entry.index, blob);
+          doneBytes += entry.size;
+        }
+        setDecryptedFiles(new Map(blobs));
+        signal.throwIfAborted();
+      }
+      await saveDecrypted(wanted, blobs);
     } catch (err) {
-      downloadFailed(err, `Failed to download ${displayName(file.name)}.`);
+      if (signal.aborted) {
+        toast.info("Download cancelled.");
+        return;
+      }
+      // What arrived before the failure isn't lost with it.
+      const arrived = wanted.filter((file) => blobs.has(file.index));
+      if (arrived.length > 0) await saveDecrypted(arrived, blobs);
+      downloadFailed(err, failure);
     } finally {
       setDownloading(null);
       setProgress(null);
+      setRetrying(false);
     }
   }
 
@@ -519,12 +551,14 @@ export default function RetrievePage() {
           burnAfterRead={state.burnAfterRead}
           downloading={downloading}
           progress={progress}
+          retrying={retrying}
           decryptedFiles={decryptedFiles}
           savedFiles={savedFiles}
           canDelete={Boolean(state.identity.deletionToken) && !state.burnAfterRead}
           deleting={deleting}
           onDownloadAll={downloadAll}
           onDownloadFile={downloadFile}
+          onCancel={() => runningRef.current?.abort()}
           onDelete={() => handleDelete(state.identity)}
         />
       );

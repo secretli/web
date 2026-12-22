@@ -53,7 +53,7 @@ export class RetrievalSession {
   }
 
   /** The session for this blob token: the one already started, or a new one. */
-  async open(blobToken: string): Promise<RetrievalSessionResponse> {
+  async open(blobToken: string, signal?: AbortSignal): Promise<RetrievalSessionResponse> {
     if (this.kept) {
       if (this.kept.blobToken === blobToken) return this.kept.session;
       // The server already accepted a token for this secret, and a secret has
@@ -62,18 +62,18 @@ export class RetrievalSession {
       throw new BlobTokenRejectedError();
     }
     try {
-      return await this.start(blobToken);
+      return await this.start(blobToken, signal);
     } catch (err) {
       if (!(err instanceof ApiError)) throw err;
       // The session this token stood for has ended, and its token stays taken.
-      if (err.status === 409) return this.start(blobToken);
+      if (err.status === 409) return this.start(blobToken, signal);
       if (err.status === 403) {
         const left = err.details?.attempts_left;
         throw new BlobTokenRejectedError(typeof left === "number" ? left : undefined);
       }
       // Gone, or used up by an opening whose answer never arrived. If that one
       // did go through, its password was right and this one is a typo.
-      if (err.status === 404 && (await this.openedUnanswered())) {
+      if (err.status === 404 && (await this.openedUnanswered(signal))) {
         throw new BlobTokenRejectedError();
       }
       throw err;
@@ -85,7 +85,7 @@ export class RetrievalSession {
     this.kept = null;
   }
 
-  private async start(blobToken: string): Promise<RetrievalSessionResponse> {
+  private async start(blobToken: string, signal?: AbortSignal): Promise<RetrievalSessionResponse> {
     const sessionToken = this.unanswered.get(blobToken) ?? newSessionToken();
     this.unanswered.set(blobToken, sessionToken);
     try {
@@ -94,6 +94,7 @@ export class RetrievalSession {
         blobToken,
         sessionToken,
         this.deletionToken,
+        signal,
       );
       this.unanswered.clear();
       this.kept = { blobToken, session };
@@ -111,10 +112,10 @@ export class RetrievalSession {
    * gone through; its session is kept then. The secret takes no more tokens,
    * so this counts as no try.
    */
-  private async openedUnanswered(): Promise<boolean> {
+  private async openedUnanswered(signal?: AbortSignal): Promise<boolean> {
     for (const blobToken of [...this.unanswered.keys()]) {
       try {
-        await this.start(blobToken);
+        await this.start(blobToken, signal);
         return true;
       } catch (err) {
         // Without an answer again it stays open whether the secret is gone.

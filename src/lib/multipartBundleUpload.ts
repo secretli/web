@@ -1,8 +1,10 @@
 import type { EncodedKeySet, KeySet, StreamPlan } from "@secretli/format";
 import { cutIntoParts, encryptStream, planStream, sha256Hex } from "@secretli/format";
 import {
+  ApiError,
   abortUploadSession,
   completeUploadSession,
+  deleteSecret,
   type StartUploadSessionResponse,
   startUploadSession,
   uploadSessionPart,
@@ -76,16 +78,18 @@ export async function uploadMultipartBundle(
 
   // Planned from names and sizes alone: the exact size is known up front.
   const plan = planStream(params.files);
-  const session = await createUploadSession(params, plan.totalSize);
   const encoded = params.baseKeySet.getEncoded();
+  let session: StartUploadSessionResponse | undefined;
 
   try {
+    session = await createUploadSession(params, plan.totalSize);
     await encryptAndUploadParts(params, plan, session);
     throwIfCancelled(params.signal);
     // The server answers a repeated complete with the same result, so a
     // transient failure here must not throw the whole upload away.
+    const { session_id, upload_token } = session;
     const response = await withTransientRetry(
-      () => completeUploadSession(session.session_id, session.upload_token),
+      () => completeUploadSession(session_id, upload_token, params.signal),
       params.signal,
     );
     return {
@@ -94,8 +98,9 @@ export async function uploadMultipartBundle(
       deletionToken: encoded.deletionToken,
     };
   } catch (err) {
-    // Whatever went wrong, the partial upload is useless: release it.
-    await abortQuietly(session.session_id, session.upload_token);
+    // Whatever went wrong, the partial upload is useless: release it, without
+    // making anyone wait for a server that may not be there.
+    if (session) void releaseQuietly(session, encoded);
     if (params.signal?.aborted || err instanceof UploadCancelledError) {
       throw new UploadCancelledError();
     }
@@ -235,24 +240,34 @@ async function createUploadSession(
     type: params.secretType,
     password_protected: params.passwordProtected,
   });
-  return startUploadSession({
-    public_id: encoded.publicID,
-    metadata_token: encoded.metadataToken,
-    blob_token: params.bundleKeySet.getEncoded().blobToken,
-    deletion_token: encoded.deletionToken,
-    encrypted_meta: encryptedMeta,
-    expiration: params.expiration,
-    burn_after_read: params.burnAfterRead,
-    blob_size: blobSize,
-  });
+  return startUploadSession(
+    {
+      public_id: encoded.publicID,
+      metadata_token: encoded.metadataToken,
+      blob_token: params.bundleKeySet.getEncoded().blobToken,
+      deletion_token: encoded.deletionToken,
+      encrypted_meta: encryptedMeta,
+      expiration: params.expiration,
+      burn_after_read: params.burnAfterRead,
+      blob_size: blobSize,
+    },
+    params.signal,
+  );
 }
 
-/** Best-effort abort; the server reaps expired sessions on its own anyway. */
-async function abortQuietly(sessionID: string, uploadToken: string) {
+/**
+ * Best-effort abort; the server reaps expired sessions on its own anyway. An
+ * upload that did complete, its answer lost or no longer waited for, is a
+ * secret nobody has the link to: that is deleted.
+ */
+async function releaseQuietly(session: StartUploadSessionResponse, encoded: EncodedKeySet) {
   try {
-    await abortUploadSession(sessionID, uploadToken);
-  } catch {
-    // ignore
+    await abortUploadSession(session.session_id, session.upload_token);
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 409) return;
+    await deleteSecret(encoded.publicID, encoded.metadataToken, encoded.deletionToken).catch(
+      () => {},
+    );
   }
 }
 

@@ -28,6 +28,15 @@ export const MAX_TRANSIENT_ATTEMPTS = 3;
 const MAX_RETRY_AFTER_MS = 30_000;
 
 /**
+ * How long a transfer waits in all for a failure to pass before it gives up:
+ * long enough for a lost Wi-Fi or a restarting server. Only the waiting
+ * counts; how long the tries themselves take says nothing about the network.
+ */
+export const TRANSFER_PATIENCE_MS = 30_000;
+const FIRST_BACKOFF_MS = 250;
+const MAX_BACKOFF_MS = 8_000;
+
+/**
  * Whether a failed request is worth retrying: network failures, server
  * errors and rate limiting. Client errors (4xx) are deterministic and must
  * surface immediately.
@@ -36,18 +45,20 @@ export function isTransientStatus(status: number): boolean {
   return status === 0 || status === 429 || status >= 500;
 }
 
+/** The wait a Retry-After header (seconds) asks for, up to a cap, if it can be read. */
+function retryAfterMs(header?: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number.parseInt(header, 10);
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+}
+
 /**
  * Delay before retrying a transient failure, honouring Retry-After (seconds)
  * from rate-limit responses up to a cap.
  */
 export function retryDelayMs(attempt: number, retryAfterHeader?: string | null): number {
-  if (retryAfterHeader) {
-    const seconds = Number.parseInt(retryAfterHeader, 10);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
-    }
-  }
-  return 250 * attempt;
+  return retryAfterMs(retryAfterHeader) ?? 250 * attempt;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -92,29 +103,31 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
 }
 
 /**
- * Retries network failures, rate limiting and server errors, waiting as long
- * as the server asks (capped by retryDelayMs). Client errors are final.
- * onRetry hears of each failure that will be retried.
+ * Runs a request of a transfer, again and again while it fails for a moment:
+ * network failures, rate limiting and server errors. The waits between the
+ * tries double up to MAX_BACKOFF_MS, or are as long as the server asks if
+ * that is longer, until TRANSFER_PATIENCE_MS have been waited; three tries it
+ * always gets. Client errors are final. onRetry hears of each failure that
+ * will be retried.
  */
 export async function withTransientRetry<T>(
   attempt: () => Promise<T>,
   signal?: AbortSignal,
   onRetry?: () => void,
 ): Promise<T> {
+  let waited = 0;
   for (let attempts = 1; ; attempts++) {
     signal?.throwIfAborted();
     try {
       return await attempt();
     } catch (err) {
-      if (
-        !(err instanceof ApiError) ||
-        !isTransientStatus(err.status) ||
-        attempts === MAX_TRANSIENT_ATTEMPTS
-      ) {
-        throw err;
-      }
+      if (!(err instanceof ApiError) || !isTransientStatus(err.status)) throw err;
+      if (waited >= TRANSFER_PATIENCE_MS && attempts >= MAX_TRANSIENT_ATTEMPTS) throw err;
       onRetry?.();
-      await wait(retryDelayMs(attempts, err.retryAfter), signal);
+      const backoff = Math.min(FIRST_BACKOFF_MS * 2 ** (attempts - 1), MAX_BACKOFF_MS);
+      const ms = Math.max(backoff, retryAfterMs(err.retryAfter) ?? 0);
+      waited += ms;
+      await wait(ms, signal);
     }
   }
 }
@@ -137,6 +150,8 @@ export interface RangeOptions {
    * the opening's answer stands.
    */
   readonly onSessionExpiry?: (expiresAt: string) => void;
+  /** Told that the range failed for a moment and is asked for again. */
+  readonly onRetry?: () => void;
 }
 
 /**
@@ -152,14 +167,17 @@ export function startRetrievalSession(
   blobToken: string,
   sessionToken: string,
   deletionToken?: string,
+  signal?: AbortSignal,
 ): Promise<RetrievalSessionResponse> {
   const headers: Record<string, string> = {
     "X-Blob-Token": blobToken,
     "X-Session-Token": sessionToken,
   };
   if (deletionToken) headers["X-Deletion-Token"] = deletionToken;
-  return withTransientRetry(() =>
-    request(`/api/v1/secrets/${publicID}/retrieval-session`, { method: "POST", headers }),
+  return withTransientRetry(
+    () =>
+      request(`/api/v1/secrets/${publicID}/retrieval-session`, { method: "POST", headers, signal }),
+    signal,
   );
 }
 
@@ -173,31 +191,35 @@ export function retrieveSecretRange(
   sessionToken: string,
   start: number,
   end: number,
-  { signal, onSessionExpiry }: RangeOptions = {},
+  { signal, onSessionExpiry, onRetry }: RangeOptions = {},
 ): Promise<Uint8Array> {
-  return withTransientRetry(async () => {
-    const { requestID, init } = withRequestID({
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-        Range: `bytes=${start}-${end}`,
-      },
-      signal,
-    });
-    const res = await doFetch(`/api/v1/secrets/${publicID}/blob`, init, requestID);
-    if (!res.ok) throw await apiErrorFromResponse(res, requestID);
-    if (res.status !== 206) {
-      throw new ApiError(
-        res.status,
-        `Expected partial content response (${res.status})`,
-        requestIDFromResponse(res, requestID),
-      );
-    }
-    // Told before the body is read, which may take minutes.
-    const expiresAt = res.headers.get("X-Session-Expires-At");
-    if (expiresAt && !Number.isNaN(Date.parse(expiresAt))) onSessionExpiry?.(expiresAt);
-    return new Uint8Array(await readBody(() => res.arrayBuffer(), requestID));
-  }, signal);
+  return withTransientRetry(
+    async () => {
+      const { requestID, init } = withRequestID({
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          Range: `bytes=${start}-${end}`,
+        },
+        signal,
+      });
+      const res = await doFetch(`/api/v1/secrets/${publicID}/blob`, init, requestID);
+      if (!res.ok) throw await apiErrorFromResponse(res, requestID);
+      if (res.status !== 206) {
+        throw new ApiError(
+          res.status,
+          `Expected partial content response (${res.status})`,
+          requestIDFromResponse(res, requestID),
+        );
+      }
+      // Told before the body is read, which may take minutes.
+      const expiresAt = res.headers.get("X-Session-Expires-At");
+      if (expiresAt && !Number.isNaN(Date.parse(expiresAt))) onSessionExpiry?.(expiresAt);
+      return new Uint8Array(await readBody(() => res.arrayBuffer(), requestID));
+    },
+    signal,
+    onRetry,
+  );
 }
 
 async function apiErrorFromResponse(res: Response, fallbackRequestID: string): Promise<ApiError> {
@@ -313,21 +335,25 @@ export interface CompleteUploadSessionResponse {
 
 export function startUploadSession(
   params: StartUploadSessionParams,
+  signal?: AbortSignal,
 ): Promise<StartUploadSessionResponse> {
   return request("/api/v1/secrets/uploads", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
+    signal,
   });
 }
 
 export function completeUploadSession(
   sessionID: string,
   uploadToken: string,
+  signal?: AbortSignal,
 ): Promise<CompleteUploadSessionResponse> {
   return request(`/api/v1/secrets/uploads/${sessionID}/complete`, {
     method: "POST",
     headers: { Authorization: `Bearer ${uploadToken}` },
+    signal,
   });
 }
 
