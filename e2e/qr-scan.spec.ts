@@ -38,7 +38,12 @@ async function writeQRVideo(text: string): Promise<string> {
 }
 
 test.describe("QR code scanning", () => {
-  test("opens a share by scanning its QR code with the camera", async ({ page, baseURL }) => {
+  test("opens a share by scanning its QR code with the camera", async ({
+    page,
+    baseURL,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "only Chromium plays a video as its camera");
     await page.goto("/share");
     await page.fill("#secret-text", `QR secret ${Date.now()}`);
     await page.click('button[type="submit"]');

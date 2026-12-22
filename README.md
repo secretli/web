@@ -50,11 +50,14 @@ With the stack up:
 
 ```bash
 e2e/static-checks.sh          # headers, routing and content types of the image, through the gateway
-pnpm e2e                      # Playwright, with axe accessibility checks on every screen
+pnpm e2e                      # Playwright in Chromium, Firefox and WebKit, with axe accessibility checks
+pnpm e2e --project=firefox    # in one of them
 pnpm e2e:large                # opt-in: a near-limit upload and download, with timing and heap samples
 ```
 
-The browser tests run in parallel. Every test comes from the same address, so the stack's server runs with its rate limits raised (`RATE_LIMIT_MULTIPLIER`, 100 by default; production leaves it unset). CI does all of this against the latest published server image; a weekly workflow runs the large-file test.
+Playwright runs its own builds of the browsers: `pnpm exec playwright install` fetches them. What only one engine offers is skipped in the others, with the reason in the test: the fake camera for the QR scanner and the save dialog for large files exist in Chromium alone. The accessibility checks run in Chromium and WebKit, since axe crashes Playwright's Firefox.
+
+The browser tests run in parallel. Every test comes from the same address, so the stack's server runs with its rate limits raised (`RATE_LIMIT_MULTIPLIER`, 100 by default; production leaves it unset). CI does all of this against the latest published server image, in one job per browser; a weekly workflow runs the large-file test.
 
 CI also runs the whole of Secretli with each change, from [secretli/e2e](https://github.com/secretli/e2e): the server and both clients against this app behind a gateway like production's, including links and codes between the command-line client and the browser. Nothing is published unless it passes.
 
