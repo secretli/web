@@ -1,6 +1,7 @@
 import {
   type BundleEntry,
   type BundleRangeFetcher,
+  CURRENT_PASSWORD_KDF,
   cutIntoParts,
   type DecryptedEntry,
   type EncodedKeySet,
@@ -8,6 +9,7 @@ import {
   KeySet,
   type OpenedBundle,
   openBundle,
+  type PasswordKdf,
   planStream,
   type SecretMeta,
   sha256Hex,
@@ -35,6 +37,12 @@ export interface BundleContents {
   readonly totalSize: number;
 }
 
+/** A password and how the secret's metadata says it is derived. */
+export interface PasswordEntry {
+  readonly password: string;
+  readonly kdf: PasswordKdf;
+}
+
 /** What a call needs from the page, and what it tells it, while it runs. */
 export interface WorkHelp {
   /** Reads a range of the encrypted bundle: only the page talks to the server. */
@@ -59,7 +67,7 @@ export interface SecretWork {
   nextPart(partSize: number, help?: WorkHelp): Promise<SealedPart | null>;
 
   /** Derives the keys that open a secret, and returns its blob token. */
-  unlock(shareSecret: string, password?: string): Promise<string>;
+  unlock(shareSecret: string, entry?: PasswordEntry): Promise<string>;
   /** Reads the file list of a bundle of this size, with the keys of unlock. */
   open(size: number, help: WorkHelp): Promise<BundleContents>;
   /** Decrypts these files of the opened bundle; see OpenedBundle.decryptFiles. */
@@ -104,14 +112,19 @@ export class DirectSecretWork implements SecretWork {
     const baseKeySet = await KeySet.generateRandom();
     const encoded = baseKeySet.getEncoded();
     const bundleKeySet = password
-      ? await KeySet.fromShareSecret(encoded.shareSecret, password)
+      ? await KeySet.fromShareSecret(encoded.shareSecret, password, CURRENT_PASSWORD_KDF)
       : baseKeySet;
     this.stream = encryptStream(plan, files, bundleKeySet);
     return {
       encoded,
       blobToken: bundleKeySet.getEncoded().blobToken,
       // The files' names are only in the bundle; the envelope pads itself.
-      encryptedMeta: await baseKeySet.encryptMeta({ type, password_protected: password !== "" }),
+      // With a password it names the derivation used above.
+      encryptedMeta: await baseKeySet.encryptMeta(
+        password
+          ? { type, password_protected: true, password_kdf: CURRENT_PASSWORD_KDF }
+          : { type, password_protected: false },
+      ),
       totalSize: plan.totalSize,
     };
   }
@@ -126,8 +139,10 @@ export class DirectSecretWork implements SecretWork {
     return { bytes: value as Uint8Array<ArrayBuffer>, sha256: await sha256Hex(value) };
   }
 
-  async unlock(shareSecret: string, password?: string): Promise<string> {
-    this.keySet = await KeySet.fromShareSecret(shareSecret, password);
+  async unlock(shareSecret: string, entry?: PasswordEntry): Promise<string> {
+    this.keySet = entry
+      ? await KeySet.fromShareSecret(shareSecret, entry.password, entry.kdf)
+      : await KeySet.fromShareSecret(shareSecret);
     return this.keySet.getEncoded().blobToken;
   }
 

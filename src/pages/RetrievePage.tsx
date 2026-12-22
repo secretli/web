@@ -5,6 +5,7 @@ import {
   KeySet,
   MAX_BUNDLE_COALESCED_PLAINTEXT_BYTES,
   type SecretMeta,
+  UnknownPasswordKdfError,
 } from "@secretli/format";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -57,6 +58,13 @@ const DAMAGED = {
 const UNKNOWN_FORMAT = {
   title: "This link can't be opened here",
   message: "It uses a format this version of Secretli doesn't understand.",
+};
+
+/** Only a newer version derives passwords in a way this one doesn't know. */
+const NEWER_VERSION = {
+  title: "This page is out of date",
+  message:
+    "The secret was made with a newer version of Secretli. Reload this page, then open the link again.",
 };
 
 /** An error page for everything the other titles don't cover. */
@@ -215,8 +223,12 @@ export default function RetrievePage() {
         clientMeta = await baseKeySet.decryptMeta(serverMeta.encrypted_meta);
       } catch (err) {
         // The library opens only metadata of the shape this version knows
-        // (FORMAT.md section 4); a kind of secret from a later version is
-        // refused here, before anything is used up.
+        // (FORMAT.md section 4); a secret from a later version is refused
+        // here, before a password is asked for or anything is used up.
+        if (err instanceof UnknownPasswordKdfError) {
+          setState({ stage: "error", ...NEWER_VERSION, owner });
+          return;
+        }
         if (err instanceof Error && err.message.startsWith("invalid metadata envelope")) {
           setState({ stage: "error", ...UNKNOWN_FORMAT, owner });
           return;
@@ -277,7 +289,9 @@ export default function RetrievePage() {
     try {
       const blobToken = await worker().unlock(
         identity.shareSecret,
-        meta.clientMeta.password_protected ? password : undefined,
+        meta.clientMeta.password_protected
+          ? { password: password ?? "", kdf: meta.clientMeta.password_kdf }
+          : undefined,
       );
       await reveal(identity, blobToken, meta.clientMeta, signal);
       return null;
