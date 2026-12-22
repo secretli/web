@@ -11,7 +11,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { Downloading, DownloadProgress } from "../components/retrieve/BundleDownload";
-import BundleDownload from "../components/retrieve/BundleDownload";
+import BundleDownload, { windowClosedMessage } from "../components/retrieve/BundleDownload";
 import LinkPrompt from "../components/retrieve/LinkPrompt";
 import {
   RetrieveError,
@@ -441,7 +441,7 @@ export default function RetrievePage() {
   /** Decrypts those of these files that aren't in memory yet, then saves them all. */
   async function download(what: Downloading, wanted: readonly BundleEntry[], failure: string) {
     if (state.stage !== "bundle-ready") return;
-    const { bundle } = state;
+    const { bundle, burnAfterRead } = state;
     // Already decrypted (for example a browser blocked some of the saves):
     // just hand the blobs to the browser again.
     const missing = wanted.filter((file) => !decryptedFiles.has(file.index));
@@ -484,7 +484,7 @@ export default function RetrievePage() {
       // What arrived before the failure isn't lost with it.
       const arrived = wanted.filter((file) => blobs.has(file.index));
       if (arrived.length > 0) await saveDecrypted(arrived, blobs);
-      downloadFailed(err, failure);
+      downloadFailed(err, failure, burnAfterRead);
     } finally {
       setDownloading(null);
       setProgress(null);
@@ -500,9 +500,11 @@ export default function RetrievePage() {
     setSavedFiles((saved) => new Set([...saved, ...files.map((file) => file.index)]));
   }
 
-  function downloadFailed(err: unknown, message: string) {
+  function downloadFailed(err: unknown, message: string, burnAfterRead: boolean) {
     if (err instanceof ApiError && err.status === 403) {
-      toast.error("The download window has expired. Open the link again to restart.");
+      // The server ended the session, whatever the countdown still says.
+      setSessionExpiresAt(new Date().toISOString());
+      toast.error(windowClosedMessage(burnAfterRead));
     } else {
       toast.error(err instanceof ApiError ? err.message : message);
     }

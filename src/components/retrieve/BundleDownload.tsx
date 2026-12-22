@@ -50,6 +50,13 @@ function formatCountdown(seconds: number): string {
   return `${minutes}:${rest.toString().padStart(2, "0")}`;
 }
 
+/** What there is to say once the window closed: only a reusable secret opens again. */
+export function windowClosedMessage(burnAfterRead: boolean): string {
+  return burnAfterRead
+    ? "The download window closed. This one-time secret can't be opened again."
+    : "The download window closed. Open the link again to start a new one.";
+}
+
 interface BundleDownloadProps {
   files: readonly BundleEntry[];
   totalSize: number;
@@ -119,9 +126,7 @@ export default function BundleDownload({
       ? "Saved. If your browser blocked one of them, use the button next to that file."
       : "Saved. Use Save to save it again."
     : expired
-      ? burnAfterRead
-        ? "The download window closed. This one-time secret can't be opened again."
-        : "The download window closed. Open the link again to start a new one."
+      ? windowClosedMessage(burnAfterRead)
       : burnAfterRead
         ? isMulti
           ? `One-time: files you don't save in the next ${countdown} are gone for good.`

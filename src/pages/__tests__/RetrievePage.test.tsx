@@ -744,6 +744,29 @@ describe("RetrievePage", () => {
       expect(signal?.aborted).toBe(true);
     });
 
+    it.each([
+      [true, "The download window closed. This one-time secret can't be opened again."],
+      [false, "The download window closed. Open the link again to start a new one."],
+    ])(
+      "says what a closed window means for the secret (one-time: %s)",
+      async (burnAfterRead, message) => {
+        await publishFiles({ "big.bin": "b".repeat(2 * 1024 * 1024) }, { burnAfterRead });
+        render(<RetrievePage />);
+        await showFiles();
+        failNextRangeRead(new ApiError(403, "invalid retrieval session"));
+
+        fireEvent.click(screen.getByRole("button", { name: "Download file" }));
+
+        // The countdown had minutes left, but the server's word counts.
+        expect(await screen.findByText(message)).toBeTruthy();
+        expect(toast.error).toHaveBeenCalledWith(message);
+        expect(screen.getByRole("button", { name: "Download file" }).hasAttribute("disabled")).toBe(
+          true,
+        );
+        expect(leavingAsks()).toBe(false);
+      },
+    );
+
     it("gives a bundle of one file a single download button", async () => {
       await publishFiles({ "only.txt": "the only file" });
       render(<RetrievePage />);
