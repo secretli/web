@@ -64,12 +64,16 @@ interface BundleDownloadProps {
   sessionExpiresAt: string;
   burnAfterRead: boolean;
   downloading: Downloading | null;
+  /** Null while the browser asks where to save. */
   progress: DownloadProgress | null;
   /** A range failed for a moment and is being asked for again. */
   retrying: boolean;
   /** The files decrypted so far, by index: saving them again fetches nothing. */
   decryptedFiles: ReadonlyMap<number, Blob>;
-  /** The files handed to the browser at least once, by index. */
+  /**
+   * The files handed to the browser or written to the disk at least once, by
+   * index. One that isn't decrypted here as well is only on the disk.
+   */
   savedFiles: ReadonlySet<number>;
   canDelete: boolean;
   deleting: boolean;
@@ -109,6 +113,9 @@ export default function BundleDownload({
   // Once a file is in memory the server session no longer matters for it.
   const allDecrypted = files.every((file) => decryptedFiles.has(file.index));
   const expired = windowClosed && !allDecrypted;
+  const onlyOnDisk = files.every(
+    (file) => savedFiles.has(file.index) && !decryptedFiles.has(file.index),
+  );
   const canGet = (file: BundleEntry) =>
     downloading === null && (decryptedFiles.has(file.index) || !windowClosed);
   // A one-time share is gone from the server: until every file is saved,
@@ -121,17 +128,19 @@ export default function BundleDownload({
   useLeaveWarning(onlyCopyHere);
 
   const countdown = formatCountdown(secondsLeft);
-  const note = allSaved
-    ? isMulti
-      ? "Saved. If your browser blocked one of them, use the button next to that file."
-      : "Saved. Use Save to save it again."
-    : expired
-      ? windowClosedMessage(burnAfterRead)
-      : burnAfterRead
-        ? isMulti
-          ? `One-time: files you don't save in the next ${countdown} are gone for good.`
-          : `One-time: if you don't save it in the next ${countdown}, it's gone for good.`
-        : `${countdown} left to download.`;
+  const note = onlyOnDisk
+    ? `Saved to the ${isMulti ? "files" : "file"} you chose.`
+    : allSaved
+      ? isMulti
+        ? "Saved. If your browser blocked one of them, use the button next to that file."
+        : "Saved. Use Save to save it again."
+      : expired
+        ? windowClosedMessage(burnAfterRead)
+        : burnAfterRead
+          ? isMulti
+            ? `One-time: files you don't save in the next ${countdown} are gone for good.`
+            : `One-time: if you don't save it in the next ${countdown}, it's gone for good.`
+          : `${countdown} left to download.`;
 
   return (
     <div className="space-y-7">
@@ -213,16 +222,14 @@ export default function BundleDownload({
                     : "Download files"}
           </Button>
         </div>
-        {downloading && (
+        {downloading && progress && (
           <ProgressRow
             label={
               retrying
                 ? "A part didn't go through. Trying it again…"
-                : progress
-                  ? `Decrypting · ${progress.label}`
-                  : "Reading the encrypted data…"
+                : `Decrypting · ${progress.label}`
             }
-            fraction={progress?.fraction}
+            fraction={progress.fraction}
             action={
               <TextButton tone="danger" onClick={onCancel}>
                 Cancel download

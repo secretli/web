@@ -26,9 +26,10 @@ export interface WorkerPort {
   postMessage(message: FromWorker, options?: { transfer?: Transferable[] }): void;
 }
 
-/** The buffers a result hands over: those of a part's bytes. */
+/** The buffers a result hands over: a piece of a file, or a part's bytes. */
 function buffersOf(result: unknown): Transferable[] {
-  const bytes = (result as { bytes?: unknown } | null)?.bytes;
+  const bytes =
+    result instanceof Uint8Array ? result : (result as { bytes?: unknown } | null)?.bytes;
   return bytes instanceof Uint8Array ? [bytes.buffer as ArrayBuffer] : [];
 }
 

@@ -59,6 +59,21 @@ describe("BundleDownload", () => {
     expect(screen.getByText(/^The download window closed\./)).toBeTruthy();
   });
 
+  it("says where large files went, also once they can't be downloaded again", () => {
+    renderFiles(1, {
+      savedFiles: new Set([0]),
+      sessionExpiresAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    expect(screen.getByText("Saved to the file you chose.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save again" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("offers no way to cancel while the browser asks where to save", () => {
+    renderFiles(1, { downloading: { kind: "all" } });
+    expect(screen.queryByRole("button", { name: "Cancel download" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Preparing…" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it("lists a short bundle whole", () => {
     renderFiles(3);
     expect(rows()).toBe(3);

@@ -3,6 +3,7 @@ import {
   DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES,
   isShareFragment,
   KeySet,
+  MAX_BUNDLE_COALESCED_PLAINTEXT_BYTES,
   type SecretMeta,
 } from "@secretli/format";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -26,6 +27,8 @@ import {
   retrieveSecretRange,
   type SecretMetadataResponse,
 } from "../lib/api";
+import { inBlocks } from "../lib/blockRanges";
+import { chooseDiskFiles, type DiskFile, isLargeFile } from "../lib/diskFile";
 import { saveFilesSequentially } from "../lib/download";
 import { downloadBatches } from "../lib/downloadBatches";
 import { displayName, downloadName } from "../lib/fileNames";
@@ -100,6 +103,8 @@ type State =
       /** Opened in the worker, which reads it through this session. */
       bundle: BundleContents;
       sessionToken: string;
+      /** The size of the encrypted bundle, as the session names it. */
+      blobSize: number;
       burnAfterRead: boolean;
     }
   | { stage: "deleted" }
@@ -152,6 +157,8 @@ export default function RetrievePage() {
   const [retrying, setRetrying] = useState(false);
   // Decrypted files stay in memory, so saving one again fetches nothing.
   const [decryptedFiles, setDecryptedFiles] = useState<ReadonlyMap<number, Blob>>(new Map());
+  // What has arrived of large files that aren't complete, in order.
+  const arrivedPartsRef = useRef(new Map<number, Blob[]>());
   const [savedFiles, setSavedFiles] = useState<ReadonlySet<number>>(new Set());
   // When the download window closes; every range read moves it on.
   const [sessionExpiresAt, setSessionExpiresAt] = useState("");
@@ -339,26 +346,24 @@ export default function RetrievePage() {
     }
 
     setDecryptedFiles(new Map());
+    arrivedPartsRef.current.clear();
     setSavedFiles(new Set());
     setState({
       stage: "bundle-ready",
       identity,
       bundle,
       sessionToken: session.session_token,
+      blobSize: session.blob_size,
       burnAfterRead: session.burn_after_read,
     });
   }
 
   /** What the worker needs to read the content: ranges, through this session. */
-  function reading(
-    identity: ShareIdentity,
-    sessionToken: string,
-    signal: AbortSignal,
-  ): AbortableHelp {
+  function reading(identity: ShareIdentity, sessionToken: string, signal: AbortSignal) {
     const { publicID } = identity.baseKeySet.getEncoded();
     return {
       signal,
-      fetchRange: async (start, end) => {
+      fetchRange: async (start: number, end: number) => {
         const range = await retrieveSecretRange(publicID, sessionToken, start, end, {
           signal,
           onSessionExpiry: setSessionExpiresAt,
@@ -463,63 +468,135 @@ export default function RetrievePage() {
     );
   }
 
-  /** Decrypts those of these files that aren't in memory yet, then saves them all. */
+  /**
+   * Decrypts those of these files that aren't in memory yet, then saves them
+   * all. Large ones go straight to the disk instead, where the browser can.
+   */
   async function download(what: Downloading, wanted: readonly BundleEntry[], failure: string) {
     if (state.stage !== "bundle-ready") return;
-    const { identity, sessionToken, burnAfterRead } = state;
+    const { identity, bundle, sessionToken, blobSize, burnAfterRead } = state;
     // Already decrypted (for example a browser blocked some of the saves):
     // just hand the blobs to the browser again.
     const missing = wanted.filter((file) => !decryptedFiles.has(file.index));
     const blobs = new Map(decryptedFiles);
+    const saveArrived = () => saveDecrypted(wanted, blobs);
     if (missing.length === 0) {
-      await saveDecrypted(wanted, blobs);
+      await saveArrived();
       return;
     }
 
     const totalBytes = missing.reduce((sum, file) => sum + file.size, 0);
     const signal = startRunning();
+    const { fetchRange } = reading(identity, sessionToken, signal);
+    const help: AbortableHelp = {
+      signal,
+      // Only a file picked out of several is read by itself. Everything, and
+      // the rest of it after a failure, need not tell where a file begins.
+      fetchRange:
+        what.kind === "file" && bundle.files.length > 1
+          ? fetchRange
+          : inBlocks(fetchRange, blobSize),
+    };
+    let diskFiles: Map<number, DiskFile> | null = null;
     setDownloading(what);
-    setProgress(downloadProgress(0, totalBytes));
     try {
+      diskFiles = await chooseDiskFiles(missing.filter(isLargeFile));
+      if (!diskFiles) return;
+      signal.throwIfAborted();
+
       let doneBytes = 0;
+      const showProgress = (bytes: number) =>
+        setProgress(downloadProgress(doneBytes + bytes, totalBytes));
+      showProgress(0);
       for (const batch of downloadBatches(missing)) {
-        const decrypted = await worker().decryptFiles(
-          batch.map((file) => file.index),
-          what.kind === "all" ? DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES : undefined,
-          {
-            ...reading(identity, sessionToken, signal),
-            onProgress: (bytes) => setProgress(downloadProgress(doneBytes + bytes, totalBytes)),
-          },
-        );
-        for (const { entry, blob } of decrypted) {
-          blobs.set(entry.index, blob);
-          doneBytes += entry.size;
+        const [first] = batch;
+        const diskFile = diskFiles.get(first.index);
+        if (diskFile) {
+          await writeToDisk(first, diskFile, { ...help, onProgress: showProgress });
+          diskFiles.delete(first.index);
+          noteSaved(batch);
+        } else if (isLargeFile(first)) {
+          blobs.set(first.index, await readInPieces(first, { ...help, onProgress: showProgress }));
+        } else {
+          const decrypted = await worker().decryptFiles(
+            batch.map((file) => file.index),
+            what.kind === "all" ? DOWNLOAD_ALL_BUNDLE_COALESCED_PLAINTEXT_BYTES : undefined,
+            { ...help, onProgress: showProgress },
+          );
+          for (const { entry, blob } of decrypted) blobs.set(entry.index, blob);
         }
+        doneBytes += batch.reduce((sum, file) => sum + file.size, 0);
         setDecryptedFiles(new Map(blobs));
         signal.throwIfAborted();
       }
-      await saveDecrypted(wanted, blobs);
+      await saveArrived();
     } catch (err) {
       if (signal.aborted) {
         toast.info("Download cancelled.");
         return;
       }
       // What arrived before the failure isn't lost with it.
-      const arrived = wanted.filter((file) => blobs.has(file.index));
-      if (arrived.length > 0) await saveDecrypted(arrived, blobs);
+      await saveArrived();
       downloadFailed(err, failure, burnAfterRead);
     } finally {
       setDownloading(null);
       setProgress(null);
       setRetrying(false);
+      // Those still here were never finished.
+      for (const diskFile of diskFiles?.values() ?? []) void diskFile.discard();
     }
   }
 
-  /** Saves these files from memory, one after another, and notes them as saved. */
+  /** Reads a file from an offset on, a request at a time, and hands over each piece. */
+  async function readPieces(
+    file: BundleEntry,
+    from: number,
+    help: AbortableHelp,
+    take: (piece: Uint8Array<ArrayBuffer>) => void | Promise<void>,
+  ) {
+    const { onProgress, ...reading } = help;
+    for (let offset = from; offset < file.size; ) {
+      onProgress?.(offset);
+      const length = Math.min(MAX_BUNDLE_COALESCED_PLAINTEXT_BYTES, file.size - offset);
+      await take(await worker().readFile(file.index, offset, length, reading));
+      help.signal?.throwIfAborted();
+      offset += length;
+    }
+    onProgress?.(file.size);
+  }
+
+  async function writeToDisk(file: BundleEntry, diskFile: DiskFile, help: AbortableHelp) {
+    await readPieces(file, 0, help, (piece) => diskFile.write(piece));
+    await diskFile.finish();
+  }
+
+  /**
+   * Collects a large file in memory where it can't go to the disk. Each piece
+   * becomes a Blob at once, which browsers may keep outside the page's memory,
+   * and stays when a later one fails: the next try goes on from there.
+   */
+  async function readInPieces(file: BundleEntry, help: AbortableHelp): Promise<Blob> {
+    const parts = arrivedPartsRef.current.get(file.index) ?? [];
+    arrivedPartsRef.current.set(file.index, parts);
+    const arrived = parts.reduce((sum, part) => sum + part.size, 0);
+    await readPieces(file, arrived, help, (piece) => {
+      parts.push(new Blob([piece]));
+    });
+    arrivedPartsRef.current.delete(file.index);
+    return new Blob(parts, { type: "application/octet-stream" });
+  }
+
+  /** Saves those of these files that are in memory, one after another. */
   async function saveDecrypted(files: readonly BundleEntry[], blobs: ReadonlyMap<number, Blob>) {
+    const here = files.filter((file) => blobs.has(file.index));
+    if (here.length === 0) return;
     await saveFilesSequentially(
-      files.map((file) => ({ name: downloadName(file.name), blob: blobs.get(file.index)! })),
+      here.map((file) => ({ name: downloadName(file.name), blob: blobs.get(file.index)! })),
     );
+    noteSaved(here);
+  }
+
+  function noteSaved(files: readonly BundleEntry[]) {
     setSavedFiles((saved) => new Set([...saved, ...files.map((file) => file.index)]));
   }
 

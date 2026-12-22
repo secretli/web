@@ -12,6 +12,7 @@ import {
   type SecretMeta,
   sha256Hex,
 } from "@secretli/format";
+import { FilePieces } from "./filePieces";
 
 /** A new secret, as far as it exists before its content is encrypted. */
 export interface NewSecret {
@@ -45,7 +46,7 @@ export interface WorkHelp {
 /**
  * The heavy part of making or opening one secret: deriving its keys from a
  * password, encrypting and decrypting. A page makes a secret with seal and
- * nextPart, or opens one with unlock, open and decryptFiles.
+ * nextPart, or opens one with unlock, open and then decryptFiles or readFile.
  */
 export interface SecretWork {
   /** Draws the keys of a new secret and lays out its bundle. */
@@ -67,6 +68,13 @@ export interface SecretWork {
     maxCoalescedPlaintextBytes: number | undefined,
     help: WorkHelp,
   ): Promise<DecryptedEntry[]>;
+  /** Decrypts length bytes of one file of the opened bundle, from offset on. */
+  readFile(
+    index: number,
+    offset: number,
+    length: number,
+    help: WorkHelp,
+  ): Promise<Uint8Array<ArrayBuffer>>;
 }
 
 /** How often encrypting tells how far it is. */
@@ -80,6 +88,7 @@ export class DirectSecretWork implements SecretWork {
   private parts?: AsyncGenerator<Uint8Array>;
   private keySet?: KeySet;
   private bundle?: OpenedBundle;
+  private pieces?: FilePieces;
   /** The help of the call that runs: a bundle and a stream outlive a call. */
   private help: WorkHelp = {};
   /** The last read, which the next one waits for: they share the help. */
@@ -125,11 +134,17 @@ export class DirectSecretWork implements SecretWork {
   open(size: number, help: WorkHelp): Promise<BundleContents> {
     return this.read(help, async () => {
       if (!this.keySet) throw new Error("not unlocked");
-      const fetchRange: BundleRangeFetcher = (start, end) =>
-        (this.help.fetchRange ?? noRanges)(start, end);
+      // The first range is the start of the bundle.
+      let head: Uint8Array | undefined;
+      const fetchRange: BundleRangeFetcher = async (start, end) => {
+        const range = await (this.help.fetchRange ?? noRanges)(start, end);
+        head ??= range;
+        return range;
+      };
       // Opening fetches a small bundle whole, and the opened bundle keeps what
       // it fetched, so nothing is fetched twice.
       this.bundle = await openBundle(fetchRange, this.keySet, size);
+      this.pieces = new FilePieces(this.keySet, size, head ?? new Uint8Array(0), this.bundle.files);
       return { files: this.bundle.files, totalSize: this.bundle.totalSize };
     });
   }
@@ -145,6 +160,18 @@ export class DirectSecretWork implements SecretWork {
         maxCoalescedPlaintextBytes,
         onProgress: ({ decryptedBytes }) => help.onProgress?.(decryptedBytes),
       });
+    });
+  }
+
+  readFile(
+    index: number,
+    offset: number,
+    length: number,
+    help: WorkHelp,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    return this.read(help, async () => {
+      if (!this.pieces) throw new Error("no bundle is open");
+      return this.pieces.read(index, offset, length, help.fetchRange ?? noRanges);
     });
   }
 

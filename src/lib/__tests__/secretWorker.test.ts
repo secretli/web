@@ -153,6 +153,22 @@ describe.each([
     expect(file.size).toBe(3_000_000);
   });
 
+  it("reads a file in pieces", async () => {
+    const content = "0123456789".repeat(200_000);
+    const { blob, shareSecret, fetchRange } = await bundleOf({ "a.txt": "a", "b.txt": content });
+    const worker = newWorker();
+    await worker.unlock(shareSecret);
+    await expect(worker.readFile(1, 0, 1, { fetchRange })).rejects.toThrow("no bundle is open");
+    await worker.open(blob.length, { fetchRange });
+
+    let text = "";
+    for (let offset = 0; offset < content.length; offset += 700_000) {
+      const length = Math.min(700_000, content.length - offset);
+      text += Buffer.from(await worker.readFile(1, offset, length, { fetchRange })).toString();
+    }
+    expect(text === content).toBe(true);
+  });
+
   it("ends a cancelled call at once, and keeps its ranges apart from the next", async () => {
     const { blob, shareSecret, fetchRange } = await bundleOf({
       "a.bin": "a".repeat(2_000_000),

@@ -75,6 +75,15 @@ export class SecretWorker implements SecretWork {
     return this.call("decryptFiles", [indices, maxCoalescedPlaintextBytes], help);
   }
 
+  readFile(
+    index: number,
+    offset: number,
+    length: number,
+    help: AbortableHelp,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    return this.call("readFile", [index, offset, length], help);
+  }
+
   /** Stops the worker in the middle of whatever it does. */
   close() {
     this.end(aborted());
