@@ -1,6 +1,19 @@
-import { type BundleEntry, createStreamBundle, KeySet, type SecretMeta } from "@secretli/format";
+import {
+  type BundleEntry,
+  CURRENT_PASSWORD_KDF,
+  createStreamBundle,
+  KeySet,
+  type SecretMeta,
+} from "@secretli/format";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
+import {
+  LATER_DERIVATION_ENVELOPE,
+  OLD_PASSWORD_BLOB_TOKEN,
+  OLD_PASSWORD_ENVELOPE,
+  VECTOR_PASSWORD,
+  VECTOR_SHARE_SECRET,
+} from "../../lib/__tests__/envelopeVectors";
 import { ApiError, type RangeOptions, type RetrievalSessionResponse } from "../../lib/api";
 import { BLOCK_BYTES } from "../../lib/blockRanges";
 import RetrievePage from "../RetrievePage";
@@ -88,7 +101,7 @@ async function publishShare(files: File[], options: ShareOptions) {
   const baseKeySet = await KeySet.generateRandom();
   const shareSecret = baseKeySet.getEncoded().shareSecret;
   const blobKeySet = options.password
-    ? await KeySet.fromShareSecret(shareSecret, options.password)
+    ? await KeySet.fromShareSecret(shareSecret, options.password, CURRENT_PASSWORD_KDF)
     : baseKeySet;
   const { blob } = await createStreamBundle(files, blobKeySet);
   const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -183,6 +196,55 @@ describe("RetrievePage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Reveal secret" }));
     expect(await screen.findByText(SECRET_TEXT)).toBeTruthy();
     expect(api.startRetrievalSession).toHaveBeenCalledTimes(1);
+  });
+
+  /** Publishes one file under the share secret of the format's envelope vectors. */
+  async function publishVector(envelope: string) {
+    const keySet = await KeySet.fromShareSecret(VECTOR_SHARE_SECRET, VECTOR_PASSWORD, "scrypt-14");
+    const { blob } = await createStreamBundle([new File(["from before"], "old.txt")], keySet);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    api.getSecretMetadata.mockResolvedValue({
+      encrypted_meta: envelope,
+      blob_size: bytes.length,
+      burn_after_read: true,
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      created_at: new Date().toISOString(),
+      opened: false,
+    });
+    api.startRetrievalSession.mockResolvedValue({
+      session_token: "session-token",
+      blob_size: bytes.length,
+      expires_at: new Date(Date.now() + 900_000).toISOString(),
+      burn_after_read: true,
+    });
+    api.retrieveSecretRange.mockImplementation(async (_id, _token, start: number, end: number) =>
+      bytes.slice(start, end + 1),
+    );
+    window.location.hash = `#${VECTOR_SHARE_SECRET}`;
+  }
+
+  it("opens a secret from before with the derivation its password was made for", async () => {
+    await publishVector(OLD_PASSWORD_ENVELOPE);
+    render(<RetrievePage />);
+
+    await submitPassword(VECTOR_PASSWORD);
+
+    expect(await screen.findByText("old.txt", undefined, AFTER_PASSWORD)).toBeTruthy();
+    expect(api.startRetrievalSession.mock.calls[0][1]).toBe(OLD_PASSWORD_BLOB_TOKEN);
+  });
+
+  it("asks to reload for a password derivation from a newer version, and uses nothing up", async () => {
+    await publishVector(LATER_DERIVATION_ENVELOPE);
+    render(<RetrievePage />);
+
+    expect(await screen.findByRole("heading", { name: "This page is out of date" })).toBeTruthy();
+    expect(
+      screen.getByText(
+        "The secret was made with a newer version of Secretli. Reload this page, then open the link again.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(api.startRetrievalSession).not.toHaveBeenCalled();
   });
 
   it("asks for the same session again when the answer to the opening was lost", async () => {

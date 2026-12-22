@@ -1,10 +1,11 @@
 // @vitest-environment node
-import { createStreamBundle, KeySet } from "@secretli/format";
+import { CURRENT_PASSWORD_KDF, createStreamBundle, KeySet } from "@secretli/format";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api";
 import { DirectSecretWork } from "../secretWork";
 import { SecretWorker, WORKER_START_MS } from "../secretWorker";
 import { serveSecretWork, type WorkerPort } from "../secretWorkPort";
+import { OLD_PASSWORD_BLOB_TOKEN, VECTOR_PASSWORD, VECTOR_SHARE_SECRET } from "./envelopeVectors";
 
 const PART_SIZE = 1024 * 1024;
 
@@ -59,7 +60,9 @@ function useWorker(worker: unknown) {
 async function bundleOf(files: Record<string, string>, password?: string) {
   const base = await KeySet.generateRandom();
   const { shareSecret } = base.getEncoded();
-  const keySet = password ? await KeySet.fromShareSecret(shareSecret, password) : base;
+  const keySet = password
+    ? await KeySet.fromShareSecret(shareSecret, password, CURRENT_PASSWORD_KDF)
+    : base;
   const bundle = await createStreamBundle(
     Object.entries(files).map(([name, content]) => new File([content], name)),
     keySet,
@@ -123,7 +126,12 @@ describe.each([
     expect(progress).toEqual([...progress].sort((a, b) => a - b));
 
     const reader = newWorker();
-    expect(await reader.unlock(secret.encoded.shareSecret, "hunter2")).toBe(secret.blobToken);
+    expect(
+      await reader.unlock(secret.encoded.shareSecret, {
+        password: "hunter2",
+        kdf: CURRENT_PASSWORD_KDF,
+      }),
+    ).toBe(secret.blobToken);
     const fetchRange = async (start: number, end: number) =>
       new Uint8Array(blob.subarray(start, end + 1));
     const bundle = await reader.open(blob.length, { fetchRange });
@@ -135,6 +143,7 @@ describe.each([
     expect(await base.decryptMeta(secret.encryptedMeta)).toMatchObject({
       type: "bundle",
       password_protected: true,
+      password_kdf: CURRENT_PASSWORD_KDF,
     });
   });
 
@@ -151,6 +160,15 @@ describe.each([
 
     const [{ blob: file }] = await worker.decryptFiles([0], undefined, { fetchRange });
     expect(file.size).toBe(3_000_000);
+  });
+
+  it("derives a password the way it is told, also the way of older secrets", async () => {
+    const worker = newWorker();
+    const entry = { password: VECTOR_PASSWORD, kdf: "scrypt-14" } as const;
+    expect(await worker.unlock(VECTOR_SHARE_SECRET, entry)).toBe(OLD_PASSWORD_BLOB_TOKEN);
+    expect(await worker.unlock(VECTOR_SHARE_SECRET, { ...entry, kdf: "scrypt-17" })).not.toBe(
+      OLD_PASSWORD_BLOB_TOKEN,
+    );
   });
 
   it("reads a file in pieces", async () => {
@@ -204,7 +222,7 @@ describe.each([
   it("passes on what the format library refuses, by its message", async () => {
     const { blob, shareSecret, fetchRange } = await bundleOf({ "a.txt": "a" });
     const worker = newWorker();
-    await worker.unlock(shareSecret, "not the password");
+    await worker.unlock(shareSecret, { password: "not the password", kdf: CURRENT_PASSWORD_KDF });
     await expect(worker.open(blob.length, { fetchRange })).rejects.toBeInstanceOf(Error);
     await expect(worker.unlock("not a share secret")).rejects.toThrow(/share secret|base64/i);
   });

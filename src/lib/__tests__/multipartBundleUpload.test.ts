@@ -1,4 +1,4 @@
-import { KeySet, openBundle, plannedBundleSize } from "@secretli/format";
+import { CURRENT_PASSWORD_KDF, KeySet, openBundle, plannedBundleSize } from "@secretli/format";
 import { ApiError, type StartUploadSessionResponse, type UploadSessionPart } from "../api";
 import {
   type MultipartBundleUploadResult,
@@ -145,7 +145,10 @@ function baseParams(files: File[], password = "") {
 
 /** The keys an upload made, from the share secret it returned. */
 function keysOf(result: MultipartBundleUploadResult, password?: string): Promise<KeySet> {
-  return KeySet.fromShareSecret(result.encoded.shareSecret, password);
+  const { shareSecret } = result.encoded;
+  return password
+    ? KeySet.fromShareSecret(shareSecret, password, CURRENT_PASSWORD_KDF)
+    : KeySet.fromShareSecret(shareSecret);
 }
 
 describe("uploadMultipartBundle", () => {
@@ -274,6 +277,12 @@ describe("uploadMultipartBundle", () => {
     await expect(openAssembled(blob, await keysOf(result))).rejects.toThrow();
     const [declared] = api.startUploadSession.mock.calls[0];
     expect(declared.blob_token).toBe(passwordKeys.getEncoded().blobToken);
+    // The envelope says how the password was derived, so that it opens again.
+    expect(await (await keysOf(result)).decryptMeta(declared.encrypted_meta)).toEqual({
+      type: "bundle",
+      password_protected: true,
+      password_kdf: CURRENT_PASSWORD_KDF,
+    });
   });
 
   it("keeps the files' names out of the envelope", async () => {

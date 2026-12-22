@@ -3,6 +3,7 @@ import {
   type BundleContents,
   DirectSecretWork,
   type NewSecret,
+  type PasswordEntry,
   type SealedPart,
   type SecretWork,
   type WorkHelp,
@@ -59,8 +60,8 @@ export class SecretWorker implements SecretWork {
     return this.call("nextPart", [partSize], help);
   }
 
-  unlock(shareSecret: string, password?: string): Promise<string> {
-    return this.call("unlock", [shareSecret, password]);
+  unlock(shareSecret: string, entry?: PasswordEntry): Promise<string> {
+    return this.call("unlock", [shareSecret, entry]);
   }
 
   open(size: number, help: AbortableHelp): Promise<BundleContents> {
