@@ -192,8 +192,8 @@ importers:
         specifier: ^5.3.0
         version: 5.3.1
       '@secretli/format':
-        specifier: https://github.com/secretli/format/releases/download/v0.9.0/secretli-format-0.9.0.tgz
-        version: https://github.com/secretli/format/releases/download/v0.9.0/secretli-format-0.9.0.tgz
+        specifier: https://github.com/secretli/format/releases/download/v0.10.0/secretli-format-0.10.0.tgz
+        version: https://github.com/secretli/format/releases/download/v0.10.0/secretli-format-0.10.0.tgz
       jsqr:
         specifier: ^1.4.0
         version: 1.4.0
@@ -689,9 +689,9 @@ packages:
   '@rolldown/pluginutils@1.1.1':
     resolution: {integrity: sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA==}
 
-  '@secretli/format@https://github.com/secretli/format/releases/download/v0.9.0/secretli-format-0.9.0.tgz':
-    resolution: {integrity: sha512-2ngvsjwoPmokRPwC/F7CG91TO9hoX6umA5ATy0bPqo9AZw54mPAARSwASn8y6sfVCPdRIN7SMKgUWWC4lIZpEA==, tarball: https://github.com/secretli/format/releases/download/v0.9.0/secretli-format-0.9.0.tgz}
-    version: 0.9.0
+  '@secretli/format@https://github.com/secretli/format/releases/download/v0.10.0/secretli-format-0.10.0.tgz':
+    resolution: {integrity: sha512-GkNzJIQabxa8Ge3Vw4BYBOy3gsBwjRe59Po9traAPGvgKwlP8IKSol6c9N8etIUJiZFEl9NyUfTrRWFgsCYEkg==, tarball: https://github.com/secretli/format/releases/download/v0.10.0/secretli-format-0.10.0.tgz}
+    version: 0.10.0
     engines: {node: '>=20.19'}
 
   '@tailwindcss/node@4.3.5':
@@ -1846,7 +1846,7 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.1': {}
 
-  '@secretli/format@https://github.com/secretli/format/releases/download/v0.9.0/secretli-format-0.9.0.tgz':
+  '@secretli/format@https://github.com/secretli/format/releases/download/v0.10.0/secretli-format-0.10.0.tgz':
     dependencies:
       '@noble/ciphers': 2.4.0
       '@noble/curves': 2.5.0
