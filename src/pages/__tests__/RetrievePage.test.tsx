@@ -164,6 +164,22 @@ describe("RetrievePage", () => {
     expect(api.startRetrievalSession).toHaveBeenCalledTimes(1);
   });
 
+  it("asks for the same session again when the answer to the opening was lost", async () => {
+    await publishTextShare({ burnAfterRead: true });
+    api.startRetrievalSession.mockRejectedValueOnce(
+      new ApiError(0, "Network error — please check your connection"),
+    );
+    render(<RetrievePage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reveal secret" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reveal secret" }));
+    expect(await screen.findByText(SECRET_TEXT)).toBeTruthy();
+    const [lost, again] = api.startRetrievalSession.mock.calls;
+    expect(again).toEqual(lost);
+  });
+
   it("starts a new session once the kept one has expired", async () => {
     await publishTextShare();
     failNextRangeRead(new ApiError(403, "invalid retrieval session"));
@@ -506,6 +522,7 @@ describe("RetrievePage", () => {
 
     expect(await screen.findByText(SECRET_TEXT)).toBeTruthy();
     expect(api.startRetrievalSession).toHaveBeenCalledWith(
+      expect.any(String),
       expect.any(String),
       expect.any(String),
       "D".repeat(43),

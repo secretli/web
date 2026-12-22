@@ -112,12 +112,43 @@ describe("retrieval sessions", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(JSON.stringify(response), { status: 201 }));
 
-    await expect(startRetrievalSession("pub-id", "blob-token")).resolves.toEqual(response);
+    await expect(startRetrievalSession("pub-id", "blob-token", "chosen")).resolves.toEqual(
+      response,
+    );
     const call = fetchSpy.mock.calls[0];
     expect(call[0]).toBe("/api/v1/secrets/pub-id/retrieval-session");
     expect(call[1]).toEqual(expect.objectContaining({ method: "POST" }));
     expectHeader(call[1], "X-Blob-Token", "blob-token");
+    expectHeader(call[1], "X-Session-Token", "chosen");
     expectHeader(call[1], "X-Request-ID");
+    expect(new Headers(call[1]?.headers).has("X-Deletion-Token")).toBe(false);
+  });
+
+  it("asks again with the same session token when the answer to an opening is lost", async () => {
+    const response = { session_token: "chosen", blob_size: 123 };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new TypeError("connection reset"))
+      .mockResolvedValueOnce(new Response("oops", { status: 502 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(response), { status: 201 }));
+
+    await expect(startRetrievalSession("pub-id", "blob-token", "chosen")).resolves.toEqual(
+      response,
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetchSpy.mock.calls) expectHeader(init, "X-Session-Token", "chosen");
+  });
+
+  it.each([400, 403, 404, 409])("takes a %s to an opening for an answer", async (status) => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ error: "no" }), { status }));
+
+    await expect(startRetrievalSession("pub-id", "blob-token", "chosen")).rejects.toMatchObject({
+      status,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it("sends the deletion token along when the owner opens their own secret", async () => {
@@ -125,7 +156,7 @@ describe("retrieval sessions", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(JSON.stringify({}), { status: 201 }));
 
-    await startRetrievalSession("pub-id", "blob-token", "deletion-token");
+    await startRetrievalSession("pub-id", "blob-token", "chosen", "deletion-token");
 
     expectHeader(fetchSpy.mock.calls[0][1], "X-Blob-Token", "blob-token");
     expectHeader(fetchSpy.mock.calls[0][1], "X-Deletion-Token", "deletion-token");

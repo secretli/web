@@ -25,15 +25,14 @@ import {
   deleteSecret,
   getSecretMetadata,
   isTransientStatus,
-  type RetrievalSessionResponse,
   retrieveSecretRange,
   type SecretMetadataResponse,
-  startRetrievalSession,
 } from "../lib/api";
 import { saveFilesSequentially } from "../lib/download";
 import { displayName, downloadName } from "../lib/fileNames";
 import { formatSize } from "../lib/format";
 import { GONE_TITLE, goneMessage } from "../lib/gone";
+import { BlobTokenRejectedError, RetrievalSession } from "../lib/retrievalSession";
 import { textToShow } from "../lib/textPreview";
 
 /** The server has no secret for this link and cannot tell why (see goneMessage). */
@@ -70,6 +69,11 @@ interface ShareIdentity {
   readonly deletionToken: string;
   /** Needed to re-derive the blob key from a password. */
   readonly shareSecret: string;
+  /**
+   * Outlives a failure while opening or reading: it must not throw away the
+   * only chance to read a one-time secret.
+   */
+  readonly session: RetrievalSession;
 }
 
 interface DecryptedMeta {
@@ -99,20 +103,6 @@ type State =
     }
   | { stage: "deleted" }
   | { stage: "error"; title: string; message: string; owner: boolean };
-
-/** The server did not accept the blob token: the link or password is wrong. */
-class BlobTokenRejectedError extends Error {
-  /**
-   * How many more wrong ones the secret takes, when the server said so; at
-   * 0 the server has deleted it.
-   */
-  readonly attemptsLeft?: number;
-
-  constructor(attemptsLeft?: number) {
-    super("The blob token was rejected");
-    this.attemptsLeft = attemptsLeft;
-  }
-}
 
 /** What the password field says after a wrong password. */
 function wrongPassword(attemptsLeft?: number): string {
@@ -160,12 +150,6 @@ export default function RetrievePage() {
   // Decrypted files stay in memory, so saving one again fetches nothing.
   const [decryptedFiles, setDecryptedFiles] = useState<ReadonlyMap<number, Blob>>(new Map());
   const [savedFiles, setSavedFiles] = useState<ReadonlySet<number>>(new Set());
-  // Starting a retrieval session is what burns a burn-after-read share, so a
-  // started session is kept and reused until the server stops accepting it. A
-  // failure while reading must not throw away the only chance to read.
-  const retrievalRef = useRef<{ blobToken: string; session: RetrievalSessionResponse } | null>(
-    null,
-  );
 
   const fetchMetadata = useCallback(async () => {
     const hash = initialHashRef.current;
@@ -206,7 +190,14 @@ export default function RetrievePage() {
 
       setState({
         stage: "confirm",
-        identity: { baseKeySet, deletionToken, shareSecret },
+        identity: {
+          baseKeySet,
+          deletionToken,
+          shareSecret,
+          // The public ID always comes from the share secret; blob access may
+          // be password-derived.
+          session: new RetrievalSession(encoded.publicID, deletionToken || undefined),
+        },
         meta: { serverMeta, clientMeta },
       });
     } catch (err) {
@@ -276,14 +267,8 @@ export default function RetrievePage() {
   }
 
   async function reveal(identity: ShareIdentity, blobKeySet: KeySet, clientMeta: SecretMeta) {
-    // The public ID always comes from the share secret; blob access may be
-    // password-derived.
     const publicID = identity.baseKeySet.getEncoded().publicID;
-    const session = await retrievalSession(
-      publicID,
-      blobKeySet.getEncoded().blobToken,
-      identity.deletionToken,
-    );
+    const session = await identity.session.open(blobKeySet.getEncoded().blobToken);
 
     let bundle: OpenedBundle;
     let textBlob: Blob | undefined;
@@ -302,7 +287,7 @@ export default function RetrievePage() {
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
-        retrievalRef.current = null;
+        identity.session.end();
         throw new RetrievalSessionExpiredError(session.burn_after_read);
       }
       throw err;
@@ -329,35 +314,6 @@ export default function RetrievePage() {
       sessionExpiresAt: session.expires_at,
       burnAfterRead: session.burn_after_read,
     });
-  }
-
-  /** Reuses the session already started with this blob token, if any. */
-  async function retrievalSession(
-    publicID: string,
-    blobToken: string,
-    deletionToken: string,
-  ): Promise<RetrievalSessionResponse> {
-    const kept = retrievalRef.current;
-    if (kept && kept.blobToken === blobToken) {
-      return kept.session;
-    }
-    // The server already accepted a token for this share, and a share has
-    // exactly one: any other token comes from a mistyped password. Asking the
-    // server would only get a 404 once a burn-after-read share is consumed.
-    if (kept) {
-      throw new BlobTokenRejectedError();
-    }
-    try {
-      const session = await startRetrievalSession(publicID, blobToken, deletionToken || undefined);
-      retrievalRef.current = { blobToken, session };
-      return session;
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        const left = err.details?.attempts_left;
-        throw new BlobTokenRejectedError(typeof left === "number" ? left : undefined);
-      }
-      throw err;
-    }
   }
 
   /**

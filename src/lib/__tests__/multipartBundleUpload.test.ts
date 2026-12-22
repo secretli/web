@@ -11,14 +11,16 @@ const api = vi.hoisted(() => ({
   uploadSessionPart: vi.fn(),
   completeUploadSession: vi.fn(),
   abortUploadSession: vi.fn(),
-  // Reset to return undefined, so retries in tests do not actually wait.
-  retryDelayMs: vi.fn(),
 }));
 
 vi.mock("../api", async (importOriginal) => {
   const original = await importOriginal<typeof import("../api")>();
   return { ...original, ...api };
 });
+
+// Records how long the retries would wait, without waiting.
+const waits = vi.hoisted(() => ({ wait: vi.fn(async (_ms: number, _signal?: AbortSignal) => {}) }));
+vi.mock("../wait", () => waits);
 
 const MIB = 1024 * 1024;
 // Small part size so a 13 MiB file yields more than one part in tests.
@@ -148,6 +150,7 @@ async function baseParams(files: File[], password?: string) {
 describe("uploadMultipartBundle", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    waits.wait.mockReset();
   });
 
   it("cuts the encrypted bundle into parts of exactly the part size, the last one shorter", async () => {
@@ -353,7 +356,7 @@ describe("uploadMultipartBundle", () => {
       uploadMultipartBundle(await baseParams([patternedFile(64)])),
     ).resolves.toBeTruthy();
     expect(api.completeUploadSession).toHaveBeenCalledTimes(2);
-    expect(api.retryDelayMs).toHaveBeenCalledWith(1, "4");
+    expect(waits.wait).toHaveBeenCalledWith(4000, undefined);
     expect(api.abortUploadSession).not.toHaveBeenCalled();
   });
 
@@ -366,13 +369,21 @@ describe("uploadMultipartBundle", () => {
     await expect(
       uploadMultipartBundle(await baseParams([patternedFile(64)])),
     ).resolves.toBeTruthy();
-    expect(api.retryDelayMs).toHaveBeenCalledWith(1, "60");
+    // As long as the page is willing to: no more than 30 seconds.
+    expect(waits.wait).toHaveBeenCalledWith(30_000, expect.any(AbortSignal));
   });
 
   it("stops waiting to retry a part once another part has failed", async () => {
     installFakeServer();
-    // A retry wait far longer than the test timeout: only an abort ends it.
-    api.retryDelayMs.mockReturnValue(10 * 60_000);
+    // A retry wait that never ends by itself: only an abort does.
+    waits.wait.mockImplementation(
+      (_ms, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(new DOMException("aborted", "AbortError")),
+          );
+        }),
+    );
     api.uploadSessionPart.mockImplementation(async (_session, _token, partNumber: number) => {
       throw partNumber === 1
         ? new ApiError(503, "storage unavailable")

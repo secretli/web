@@ -1,3 +1,5 @@
+import { wait } from "./wait";
+
 export class ApiError extends Error {
   readonly status: number;
   readonly requestId?: string;
@@ -89,8 +91,32 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
   return readBody(() => res.json(), requestID);
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Retries network failures, rate limiting and server errors, waiting as long
+ * as the server asks (capped by retryDelayMs). Client errors are final.
+ * onRetry hears of each failure that will be retried.
+ */
+export async function withTransientRetry<T>(
+  attempt: () => Promise<T>,
+  signal?: AbortSignal,
+  onRetry?: () => void,
+): Promise<T> {
+  for (let attempts = 1; ; attempts++) {
+    signal?.throwIfAborted();
+    try {
+      return await attempt();
+    } catch (err) {
+      if (
+        !(err instanceof ApiError) ||
+        !isTransientStatus(err.status) ||
+        attempts === MAX_TRANSIENT_ATTEMPTS
+      ) {
+        throw err;
+      }
+      onRetry?.();
+      await wait(retryDelayMs(attempts, err.retryAfter), signal);
+    }
+  }
 }
 
 // --- Retrieval sessions and ranges ---
@@ -103,34 +129,42 @@ export interface RetrievalSessionResponse {
 }
 
 /**
- * Opens a secret for reading. The owner's deletion token, when there is one,
- * tells the server that the owner is looking rather than a recipient getting
- * it.
+ * Opens a secret for reading, as the session whose token the caller chose:
+ * repeating the request with the same token gets the same session, so a lost
+ * answer is asked for again. A server that doesn't know X-Session-Token
+ * ignores it: use the token in the answer. The owner's deletion token, when
+ * there is one, tells the server that the owner is looking rather than a
+ * recipient getting it.
  */
-export async function startRetrievalSession(
+export function startRetrievalSession(
   publicID: string,
   blobToken: string,
+  sessionToken: string,
   deletionToken?: string,
 ): Promise<RetrievalSessionResponse> {
-  return request(`/api/v1/secrets/${publicID}/retrieval-session`, {
-    method: "POST",
-    headers: deletionToken
-      ? { "X-Blob-Token": blobToken, "X-Deletion-Token": deletionToken }
-      : { "X-Blob-Token": blobToken },
-  });
+  const headers: Record<string, string> = {
+    "X-Blob-Token": blobToken,
+    "X-Session-Token": sessionToken,
+  };
+  if (deletionToken) headers["X-Deletion-Token"] = deletionToken;
+  return withTransientRetry(() =>
+    request(`/api/v1/secrets/${publicID}/retrieval-session`, { method: "POST", headers }),
+  );
 }
 
-export async function retrieveSecretRange(
+/**
+ * Reads the bytes from start to end, both inclusive. A gigabyte download is
+ * hundreds of range requests; one transient failure must not throw the whole
+ * transfer away.
+ */
+export function retrieveSecretRange(
   publicID: string,
   sessionToken: string,
   start: number,
   end: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  // A gigabyte download is hundreds of range requests; one transient failure
-  // must not throw the whole transfer away.
-  let lastError: ApiError | undefined;
-  for (let attempt = 1; attempt <= MAX_TRANSIENT_ATTEMPTS; attempt++) {
+  return withTransientRetry(async () => {
     const { requestID, init } = withRequestID({
       method: "GET",
       headers: {
@@ -139,25 +173,8 @@ export async function retrieveSecretRange(
       },
       signal,
     });
-    let res: Response;
-    try {
-      res = await doFetch(`/api/v1/secrets/${publicID}/blob`, init, requestID);
-    } catch (err) {
-      if (!(err instanceof ApiError)) throw err;
-      lastError = err;
-      if (attempt < MAX_TRANSIENT_ATTEMPTS) await delay(retryDelayMs(attempt));
-      continue;
-    }
-
-    if (!res.ok) {
-      const apiErr = await apiErrorFromResponse(res, requestID);
-      if (!isTransientStatus(res.status)) throw apiErr;
-      lastError = apiErr;
-      if (attempt < MAX_TRANSIENT_ATTEMPTS) {
-        await delay(retryDelayMs(attempt, res.headers.get("Retry-After")));
-      }
-      continue;
-    }
+    const res = await doFetch(`/api/v1/secrets/${publicID}/blob`, init, requestID);
+    if (!res.ok) throw await apiErrorFromResponse(res, requestID);
     if (res.status !== 206) {
       throw new ApiError(
         res.status,
@@ -165,16 +182,8 @@ export async function retrieveSecretRange(
         requestIDFromResponse(res, requestID),
       );
     }
-
-    try {
-      return new Uint8Array(await readBody(() => res.arrayBuffer(), requestID));
-    } catch (err) {
-      if (!(err instanceof ApiError)) throw err;
-      lastError = err;
-      if (attempt < MAX_TRANSIENT_ATTEMPTS) await delay(retryDelayMs(attempt));
-    }
-  }
-  throw lastError ?? new ApiError(0, "Network error — please check your connection");
+    return new Uint8Array(await readBody(() => res.arrayBuffer(), requestID));
+  }, signal);
 }
 
 async function apiErrorFromResponse(res: Response, fallbackRequestID: string): Promise<ApiError> {

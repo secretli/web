@@ -1,15 +1,12 @@
 import type { EncodedKeySet, KeySet, StreamPlan } from "@secretli/format";
 import { cutIntoParts, encryptStream, planStream, sha256Hex } from "@secretli/format";
 import {
-  ApiError,
   abortUploadSession,
   completeUploadSession,
-  isTransientStatus,
-  MAX_TRANSIENT_ATTEMPTS,
-  retryDelayMs,
   type StartUploadSessionResponse,
   startUploadSession,
   uploadSessionPart,
+  withTransientRetry,
 } from "./api";
 
 export const MULTIPART_UPLOAD_CONCURRENCY = 3;
@@ -260,34 +257,6 @@ async function abortQuietly(sessionID: string, uploadToken: string) {
 }
 
 /**
- * Retries network failures, rate limiting and server errors, waiting as long
- * as the server asks (capped by retryDelayMs). Client errors are final.
- * onRetry hears of each failure that will be retried.
- */
-async function withTransientRetry<T>(
-  request: () => Promise<T>,
-  signal?: AbortSignal,
-  onRetry?: () => void,
-): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    throwIfCancelled(signal);
-    try {
-      return await request();
-    } catch (err) {
-      if (
-        !(err instanceof ApiError) ||
-        !isTransientStatus(err.status) ||
-        attempt === MAX_TRANSIENT_ATTEMPTS
-      ) {
-        throw err;
-      }
-      onRetry?.();
-      await delay(retryDelayMs(attempt, err.retryAfter), signal);
-    }
-  }
-}
-
-/**
  * Runs part uploads with bounded concurrency. The first failure is kept and
  * aborts the uploads still running; the caller sees it on its next schedule(),
  * throwIfFailed() or drain(), so a failed part can never go unnoticed.
@@ -359,23 +328,4 @@ function throwIfCancelled(signal?: AbortSignal) {
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-}
-
-/** Waits, unless the signal fires first: a cancelled upload stops waiting. */
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new UploadCancelledError());
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new UploadCancelledError());
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
