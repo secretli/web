@@ -1,8 +1,9 @@
 import type { BundleEntry } from "@secretli/format";
 import { fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import BundleDownload, { FILES_SHOWN_AT_ONCE } from "../retrieve/BundleDownload";
 
-function renderFiles(count: number) {
+function renderFiles(count: number, props: Partial<ComponentProps<typeof BundleDownload>> = {}) {
   const files: BundleEntry[] = Array.from({ length: count }, (_, index) => ({
     index,
     name: `file-${index}.txt`,
@@ -24,6 +25,7 @@ function renderFiles(count: number) {
       onDownloadAll={vi.fn()}
       onDownloadFile={vi.fn()}
       onDelete={vi.fn()}
+      {...props}
     />,
   );
 }
@@ -44,6 +46,15 @@ describe("BundleDownload", () => {
     expect(screen.queryByText(/more\. Downloading the files/)).toBeNull();
     // The title counts them all.
     expect(screen.getByText(`${2 * FILES_SHOWN_AT_ONCE + 50} files · 450 B`)).toBeTruthy();
+  });
+
+  it("keeps the window open while a download runs, whatever the countdown says", () => {
+    const past = { sessionExpiresAt: new Date(Date.now() - 1000).toISOString() };
+    renderFiles(1, { ...past, downloading: { kind: "all" } });
+    expect(screen.queryByText(/The download window closed/)).toBeNull();
+
+    renderFiles(1, past);
+    expect(screen.getByText(/^The download window closed\./)).toBeTruthy();
   });
 
   it("lists a short bundle whole", () => {

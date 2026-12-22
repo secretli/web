@@ -52,6 +52,7 @@ function formatCountdown(seconds: number): string {
 interface BundleDownloadProps {
   files: readonly BundleEntry[];
   totalSize: number;
+  /** When the download window closes, as far as the server has said. */
   sessionExpiresAt: string;
   burnAfterRead: boolean;
   downloading: Downloading | null;
@@ -87,7 +88,9 @@ export default function BundleDownload({
   const [shownCount, setShownCount] = useState(FILES_SHOWN_AT_ONCE);
   const hiddenCount = Math.max(0, files.length - shownCount);
   const secondsLeft = useSecondsUntil(sessionExpiresAt);
-  const windowClosed = secondsLeft === 0;
+  // Reading keeps the window open, and the page hears of its new end only with
+  // the next range: while a download runs, the countdown decides nothing.
+  const windowClosed = secondsLeft === 0 && downloading === null;
   const someSaved = files.some((file) => savedFiles.has(file.index));
   const allSaved = files.every((file) => savedFiles.has(file.index));
   // Once a file is in memory the server session no longer matters for it.

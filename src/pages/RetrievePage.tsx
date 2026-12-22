@@ -98,7 +98,6 @@ type State =
       identity: ShareIdentity;
       /** Reads the files through the retrieval session it was opened with. */
       bundle: OpenedBundle;
-      sessionExpiresAt: string;
       burnAfterRead: boolean;
     }
   | { stage: "deleted" }
@@ -150,6 +149,8 @@ export default function RetrievePage() {
   // Decrypted files stay in memory, so saving one again fetches nothing.
   const [decryptedFiles, setDecryptedFiles] = useState<ReadonlyMap<number, Blob>>(new Map());
   const [savedFiles, setSavedFiles] = useState<ReadonlySet<number>>(new Set());
+  // When the download window closes; every range read moves it on.
+  const [sessionExpiresAt, setSessionExpiresAt] = useState("");
 
   const fetchMetadata = useCallback(async () => {
     const hash = initialHashRef.current;
@@ -269,6 +270,7 @@ export default function RetrievePage() {
   async function reveal(identity: ShareIdentity, blobKeySet: KeySet, clientMeta: SecretMeta) {
     const publicID = identity.baseKeySet.getEncoded().publicID;
     const session = await identity.session.open(blobKeySet.getEncoded().blobToken);
+    setSessionExpiresAt(session.expires_at);
 
     let bundle: OpenedBundle;
     let textBlob: Blob | undefined;
@@ -278,7 +280,9 @@ export default function RetrievePage() {
       // what it fetched, so nothing is fetched twice.
       bundle = await openBundle(
         (start: number, end: number) =>
-          retrieveSecretRange(publicID, session.session_token, start, end),
+          retrieveSecretRange(publicID, session.session_token, start, end, {
+            onSessionExpiry: setSessionExpiresAt,
+          }),
         blobKeySet,
         session.blob_size,
       );
@@ -311,7 +315,6 @@ export default function RetrievePage() {
       stage: "bundle-ready",
       identity,
       bundle,
-      sessionExpiresAt: session.expires_at,
       burnAfterRead: session.burn_after_read,
     });
   }
@@ -512,7 +515,7 @@ export default function RetrievePage() {
         <BundleDownload
           files={state.bundle.files}
           totalSize={state.bundle.totalSize}
-          sessionExpiresAt={state.sessionExpiresAt}
+          sessionExpiresAt={sessionExpiresAt}
           burnAfterRead={state.burnAfterRead}
           downloading={downloading}
           progress={progress}

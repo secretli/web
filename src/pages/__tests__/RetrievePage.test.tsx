@@ -1,7 +1,7 @@
 import { createStreamBundle, KeySet, type SecretMeta } from "@secretli/format";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
-import { ApiError, type RetrievalSessionResponse } from "../../lib/api";
+import { ApiError, type RangeOptions, type RetrievalSessionResponse } from "../../lib/api";
 import RetrievePage from "../RetrievePage";
 
 const api = vi.hoisted(() => ({
@@ -42,6 +42,8 @@ interface ShareOptions {
   type?: string;
   /** When the retrieval session ends; in 15 minutes unless set. */
   sessionExpiresAt?: string;
+  /** What each range answers as the session's new end, on a server that moves it. */
+  movesSessionTo?: () => string;
   /** How many wrong blob tokens the fake server takes before it deletes the secret; 10 unless set. */
   wrongTokensLeft?: number;
 }
@@ -108,8 +110,11 @@ async function publishShare(files: File[], options: ShareOptions) {
       };
     },
   );
-  api.retrieveSecretRange.mockImplementation(async (_id, _token, start: number, end: number) =>
-    bytes.slice(start, end + 1),
+  api.retrieveSecretRange.mockImplementation(
+    async (_id, _token, start: number, end: number, { onSessionExpiry }: RangeOptions) => {
+      if (options.movesSessionTo) onSessionExpiry?.(options.movesSessionTo());
+      return bytes.slice(start, end + 1);
+    },
   );
 
   // An owner link carries the 43-character deletion token after "!".
@@ -708,6 +713,24 @@ describe("RetrievePage", () => {
 
       expect(screen.getByText(/^\d+:\d\d left to download\.$/)).toBeTruthy();
       expect(leavingAsks()).toBe(false);
+    });
+
+    it("moves the countdown on with every range it reads", async () => {
+      const MIB = 1024 * 1024;
+      const minutes = [10, 14];
+      await publishFiles(
+        { "a.bin": "a".repeat(2 * MIB), "b.bin": "b".repeat(2 * MIB) },
+        {
+          movesSessionTo: () =>
+            new Date(Date.now() + (minutes.shift() ?? 0) * 60_000 + 500).toISOString(),
+        },
+      );
+      render(<RetrievePage />);
+      await showFiles();
+      expect(screen.getByText(/^(10:00|9:5\d) left to download\.$/)).toBeTruthy();
+
+      await clickAndWaitForSave("Download b.bin");
+      expect(await screen.findByText(/^(14:00|13:5\d) left to download\.$/)).toBeTruthy();
     });
 
     it("stops asking once the window closed with nothing left to save", async () => {

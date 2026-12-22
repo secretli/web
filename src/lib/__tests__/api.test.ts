@@ -181,6 +181,44 @@ describe("retrieval sessions", () => {
     expectHeader(call[1], "X-Request-ID");
   });
 
+  it("tells the session's new end as soon as a range answers", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    let sendBody = () => {};
+    const body = new ReadableStream({
+      start(controller) {
+        sendBody = () => {
+          controller.enqueue(bytes);
+          controller.close();
+        };
+      },
+    });
+    const end = "2026-12-22T12:30:00Z";
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(body, { status: 206, headers: { "X-Session-Expires-At": end } }),
+    );
+    const onSessionExpiry = vi.fn();
+
+    const range = retrieveSecretRange("pub-id", "session-token", 0, 2, { onSessionExpiry });
+    await vi.waitFor(() => expect(onSessionExpiry).toHaveBeenCalledWith(end));
+    sendBody();
+    await expect(range).resolves.toEqual(bytes);
+  });
+
+  it.each([undefined, "", "soon"])(
+    "says nothing about the session's end when the server doesn't (%s)",
+    async (value) => {
+      const headers = value === undefined ? undefined : { "X-Session-Expires-At": value };
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(new Uint8Array([1]), { status: 206, headers }),
+      );
+      const onSessionExpiry = vi.fn();
+
+      await retrieveSecretRange("pub-id", "session-token", 0, 0, { onSessionExpiry });
+
+      expect(onSessionExpiry).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects non-partial range responses", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(new Uint8Array([1, 2, 3])));
 

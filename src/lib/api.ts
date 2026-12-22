@@ -124,8 +124,19 @@ export async function withTransientRetry<T>(
 export interface RetrievalSessionResponse {
   session_token: string;
   blob_size: number;
+  /** When the session ends, unless reading moves its end (see RangeOptions). */
   expires_at: string;
   burn_after_read: boolean;
+}
+
+export interface RangeOptions {
+  readonly signal?: AbortSignal;
+  /**
+   * Told the session's new end with every range: reading keeps the session
+   * open. A server that doesn't move it doesn't say so either, and the end in
+   * the opening's answer stands.
+   */
+  readonly onSessionExpiry?: (expiresAt: string) => void;
 }
 
 /**
@@ -162,7 +173,7 @@ export function retrieveSecretRange(
   sessionToken: string,
   start: number,
   end: number,
-  signal?: AbortSignal,
+  { signal, onSessionExpiry }: RangeOptions = {},
 ): Promise<Uint8Array> {
   return withTransientRetry(async () => {
     const { requestID, init } = withRequestID({
@@ -182,6 +193,9 @@ export function retrieveSecretRange(
         requestIDFromResponse(res, requestID),
       );
     }
+    // Told before the body is read, which may take minutes.
+    const expiresAt = res.headers.get("X-Session-Expires-At");
+    if (expiresAt && !Number.isNaN(Date.parse(expiresAt))) onSessionExpiry?.(expiresAt);
     return new Uint8Array(await readBody(() => res.arrayBuffer(), requestID));
   }, signal);
 }
