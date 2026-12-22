@@ -79,9 +79,11 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright-version.outputs.version }}
 
-      # With the system libraries it needs: the runner lacks some of WebKit's.
+      # The runner lacks some of the system libraries WebKit needs. The others
+      # do without: apt-get can hang on a stalled mirror.
       - name: Install Playwright browser
-        run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
+        timeout-minutes: 10
+        run: pnpm exec playwright install ${{ matrix.browser == 'webkit' && '--with-deps' || '' }} ${{ matrix.browser }}
 
       # The stack comes from secretli/e2e: this app's image, built here, and
       # the latest published server image with raised rate limits.
