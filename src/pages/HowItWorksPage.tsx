@@ -89,7 +89,7 @@ export default function HowItWorksPage() {
         </p>
       </Section>
 
-      <Section title="Backups and metrics">
+      <Section title="Backups, metrics and logs">
         <p>
           The database is backed up continuously to object storage in another data center, and the
           backups are kept for a week, the oldest of them a day or two longer. They hold what the
@@ -99,18 +99,28 @@ export default function HowItWorksPage() {
           can tell when a secret was opened or deleted.
         </p>
         <p>
-          The server reports counts to Grafana Cloud so its operation can be watched: requests per
-          route and status and how long they took, how many secrets were made, how many are live and
-          how many bytes they take up. These are totals, sampled every minute, without IDs or
-          addresses.
+          The server counts requests per route and status and how long they took, how many secrets
+          were made, how many are live and how many bytes they take up, so its operation can be
+          watched. These are totals, sampled every 30 seconds, without IDs or addresses. They stay
+          on the servers Secretli runs on and are kept for 15 days.
+        </p>
+        <p>
+          The logs of the server and of the gateway in front of it stay there too, until newer lines
+          push them out, and at the latest until a new version of the program that wrote them
+          replaces it. They hold the kind of each request, its result and how long it took, but no
+          addresses, no links and no IDs of secrets. Your address is only in the server's memory, to
+          limit how much one address can ask for: it is forgotten a few minutes after your last
+          request, and after large uploads at the latest after about four and a half hours.
         </p>
       </Section>
 
       <Section title="Opens once">
         <p>
           Links open once unless you choose otherwise. The moment the recipient opens one, the
-          server marks it used and refuses every request after that. For files, the download window
-          stays open for 15 minutes so the transfer can finish; then the data is gone.
+          server marks it used and opens it for nobody else. Only the browser that opened it can ask
+          again, in case the answer got lost on the way. For files, the download window stays open
+          while the download is running and closes 15 minutes after its last request, never later
+          than the secret would have expired; then the data is gone.
         </p>
         <p>
           Everything expires, from 5 minutes to 7 days after you made it: never sooner than you
