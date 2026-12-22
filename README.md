@@ -68,6 +68,8 @@ nginx, unprivileged, on port 8080, built for `linux/amd64` and `linux/arm64`:
 - **Security headers** on every response: a content security policy that allows nothing but this origin, no framing, no referrer, and the camera for this origin only, for the QR scanner.
 - **Caching:** the hashed files under `/assets/` are cached for a year; the index, the service worker and the manifest are revalidated on every load, so a deploy reaches everyone at once.
 - **Routing:** any path that is not a file serves the app's index, which routes in the browser. `/api/` answers with a JSON 404, in case a request ever arrives here instead of at the server. `/healthz` is for the orchestrator's probes.
+- **security.txt:** `/.well-known/security.txt` ([RFC 9116](https://www.rfc-editor.org/rfc/rfc9116)) says whom to tell about a vulnerability. It expires on 2027-12-01; renew the date in `public/.well-known/security.txt` before then.
+- **Base images** are pinned by digest in the `Dockerfile`, each with a tag to read; Renovate updates both.
 
 Every change on `main` that passes CI is published to the GitHub Container Registry as `ghcr.io/secretli/web:main`, `:sha-<commit>` and `:<YYYYMMDD-HHmmss>-<commit>`, with an SBOM, SLSA provenance and a keyless cosign signature:
 
